@@ -32,7 +32,14 @@ def observation(name="65G5", *, channel="Currys", price="1899.0", days=0, at="11
         (NOW.date() + timedelta(days=days)).isoformat(), at, "LG", name,
         country, channel, price, currency, "电视价格观测", "Success", "持平",
     )
-    return dict(zip(prices_io.PRICES_COLUMNS, values))
+    row = dict.fromkeys(prices_io.PRICES_COLUMNS, "")
+    row.update(zip(prices_io.LEGACY_PRICES_COLUMNS, values))
+    if channel == "Boulanger":
+        url = "https://www.boulanger.com/ref/1220582"
+        row.update({"Source URL": url, "Final URL": url, "Source Ref": "1220582",
+                    "Page Title": f"TV OLED LG {name}", "Observation Source": "product_page",
+                    "Seller": "Boulanger", "Condition": "new", "Availability": "in_stock"})
+    return row
 
 
 def write_csv(path: Path, rows) -> None:
@@ -99,7 +106,7 @@ def test_empty_or_partial_csv_cannot_claim_success(tmp_path):
     payload = directory / publication.PAYLOAD_NAME
     payload.write_bytes(b"Date,Price\n2026-10-09,1899\n")
     change_manifest(directory, sha256=hashlib.sha256(payload.read_bytes()).hexdigest())
-    with pytest.raises(publication.PublicationError, match="11 列"):
+    with pytest.raises(publication.PublicationError, match="表头"):
         publication.validate_artifact(directory, IDENTITY, now=NOW)
 
 

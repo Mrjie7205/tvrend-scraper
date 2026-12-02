@@ -17,7 +17,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from monitor_prices.prices_io import DEFAULT_KEEP_DAYS, PRICES_COLUMNS
+from monitor_prices.prices_io import DEFAULT_KEEP_DAYS, LEGACY_PRICES_COLUMNS, PRICES_COLUMNS
+from monitor_prices.boulanger_identity import is_tv_facet, offer_issue, product_ref
 
 
 CHANNEL_SCOPE = {
@@ -28,7 +29,7 @@ CHANNEL_SCOPE = {
 PRICE_PATH = "raw/prices.csv"
 PAYLOAD_NAME = "prices.csv"
 MANIFEST_NAME = "manifest.json"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class PublicationError(RuntimeError):
@@ -97,12 +98,12 @@ def _rows_bytes(rows: Sequence[Mapping[str, object]], *, line_ending: str = "\r\
 def _read_csv(payload: bytes) -> list[dict[str, str]]:
     try:
         reader = csv.DictReader(io.StringIO(payload.decode("utf-8-sig"), newline=""), strict=True)
-        if reader.fieldnames != list(PRICES_COLUMNS):
-            raise PublicationError("价格文件的 11 列名称或顺序不符")
+        if tuple(reader.fieldnames or ()) not in (LEGACY_PRICES_COLUMNS, PRICES_COLUMNS):
+            raise PublicationError("价格文件列名或顺序不符")
         rows = list(reader)
         if any(None in row or any(value is None for value in row.values()) for row in rows):
             raise PublicationError("价格文件存在列数不符的记录")
-        return rows
+        return [{column: row.get(column, "") for column in PRICES_COLUMNS} for row in rows]
     except (UnicodeError, csv.Error) as exc:
         raise PublicationError(f"价格文件无法完整读取: {exc}") from exc
 
@@ -127,6 +128,16 @@ def _validate_observations(rows: Sequence[Mapping[str, object]], identity: RunId
             raise PublicationError(f"第 {index} 行渠道、国家或币种与运行身份不符")
         if row.get("Status") != "Success" or not str(row.get("Product Name", "")).strip() or not str(row.get("Brand", "")).strip():
             raise PublicationError(f"第 {index} 行不是完整成功记录")
+        if identity.channel == "Boulanger":
+            ref, source = row["Source Ref"], row["Observation Source"]
+            final_url = row["Final URL"]
+            location_ok = ((source == "product_page" and product_ref(final_url) == ref)
+                           or (source == "batch_catalog" and is_tv_facet(final_url)))
+            title = str(row["Page Title"])
+            if (not ref or not str(row["Seller"]).strip() or product_ref(row["Source URL"]) != ref or not location_ok
+                    or not title or title == "Batch category snapshot"
+                    or offer_issue(title, row["Condition"], row["Availability"])):
+                raise PublicationError(f"第 {index} 行 Boulanger 新品在售主报价证据不完整")
         observed_date = _date(str(row.get("Date", "")))
         observed_time = str(row.get("Time", ""))
         if observed_date is None or abs((observed_date - captured_at.date()).days) > 1:
@@ -195,12 +206,16 @@ def validate_artifact(directory: Path, expected: RunIdentity, *,
     for name, value in asdict(expected).items():
         if manifest.get(name) != value:
             raise PublicationError(f"产物身份不符: {name}")
-    if manifest.get("schema_version") != SCHEMA_VERSION or manifest.get("columns") != list(PRICES_COLUMNS):
+    schema = (manifest.get("schema_version"), manifest.get("columns"))
+    if schema not in [(SCHEMA_VERSION, list(PRICES_COLUMNS)), (1, list(LEGACY_PRICES_COLUMNS))]:
         raise PublicationError("产物字段版本不符")
     if manifest.get("country") != CHANNEL_SCOPE[expected.channel][0]:
         raise PublicationError("产物国家不符")
     if manifest.get("sha256") != hashlib.sha256(payload).hexdigest():
         raise PublicationError("产物内容校验和不符")
+    header = next(csv.reader(io.StringIO(payload.decode("utf-8-sig"), newline="")), [])
+    if header != manifest["columns"]:
+        raise PublicationError("产物表头与 manifest 不一致")
     if type(manifest.get("max_skus")) is not int or manifest["max_skus"] < 0 or type(manifest.get("smoke_test")) is not bool:
         raise PublicationError("产物烟测标识不合法")
     if manifest["smoke_test"] != (manifest["max_skus"] != 0):

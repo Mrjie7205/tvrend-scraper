@@ -39,6 +39,7 @@ from monitor_prices.core import (  # noqa: E402
 from monitor_prices.checkpoint import reset_checkpoint, write_checkpoint  # noqa: E402
 from monitor_prices.prices_io import (  # noqa: E402
     append_prices,
+    comparison_name,
     compute_price_trend,
     load_active_skus,
     load_latest_historical_prices,
@@ -66,12 +67,19 @@ def _safe_filename(s: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]", "_", s or "unknown")[:64]
 
 
+def _quote_name(adapter, sku, offer=None):
+    ref = adapter.batch_price_key(sku["url"])
+    if offer is None:
+        offer = getattr(adapter, "batch_evidence", {}).get(ref) or {}
+    return comparison_name(sku["product_name"], sku["platform"], ref, offer.get("Seller", ""))
+
+
 def _batch_prices_pass_history_guard(adapter, skus: list[dict], prices: dict, hist: dict) -> bool:
     """用最近一次成功价拦截系统性错位（优惠额、月供被当售价等）。"""
     ratios: list[float] = []
     for sku in skus:
         price_data = prices.get(adapter.batch_price_key(sku["url"]))
-        old = hist.get(f"{sku['product_name']}_{sku['country']}_{sku['platform']}")
+        old = hist.get(f"{_quote_name(adapter, sku)}_{sku['country']}_{sku['platform']}")
         if not price_data or not old or old <= 0:
             continue
         ratios.append(float(price_data[0]) / float(old))
@@ -103,7 +111,7 @@ def _batch_price_outlier_keys(adapter, skus: list[dict], prices: dict, hist: dic
     for sku in skus:
         key = adapter.batch_price_key(sku["url"])
         price_data = prices.get(key)
-        old = hist.get(f"{sku['product_name']}_{sku['country']}_{sku['platform']}")
+        old = hist.get(f"{_quote_name(adapter, sku)}_{sku['country']}_{sku['platform']}")
         if not key or not price_data or not old or old <= 0:
             continue
         ratio = float(price_data[0]) / float(old)
@@ -162,7 +170,7 @@ async def _retain_batch_candidates(adapter, skus, prices, hist, *, guard):
         if not price_data or _candidate_key(sku) in pending:
             continue
         price, currency = price_data
-        baseline = getattr(hist, "observations", {}).get((sku["product_name"], sku["country"], sku["platform"], str(currency).upper()))
+        baseline = getattr(hist, "observations", {}).get((_quote_name(adapter, sku), sku["country"], sku["platform"], str(currency).upper()))
         if not baseline or not classify_change(baseline.get("price"), price, old_currency=baseline.get("currency"), currency=currency):
             continue
         path = await record_price_change(
@@ -209,7 +217,7 @@ async def _observe_success(result, sku, hist, adapter, browser, *, page=None, co
     candidate = getattr(hist, "pending_candidates", {}).get(_candidate_key(sku))
     if page is not None and candidate and _same_candidate_price(candidate, result):
         return  # 同价PDP通过同一个候选事件确认，finally会留同页截图及独立复核时间。
-    baseline = getattr(hist, "observations", {}).get((sku["product_name"], sku["country"], sku["platform"], str(result["Currency"]).upper()))
+    baseline = getattr(hist, "observations", {}).get((_quote_name(adapter, sku, result), sku["country"], sku["platform"], str(result["Currency"]).upper()))
     if not baseline or not classify_change(baseline["price"], result["Price"], old_currency=baseline["currency"], currency=result["Currency"]):
         return
     observation = {"price": result["Price"], "currency": result["Currency"],
@@ -270,7 +278,14 @@ async def _observe_success(result, sku, hist, adapter, browser, *, page=None, co
                 return
             if guard is not None:
                 guard.observe(sku, http_status=status)
-            price = await adapter.extract_price(verification_page)
+            if sku["platform"].casefold() == "boulanger":
+                offer, reason = await adapter.verified_product_offer(verification_page, sku)
+                if not offer:
+                    verification = {"status": reason, "http_status": status, "url": verification_page.url}
+                    return
+                price = (offer["Price"], offer["Currency"])
+            else:
+                price = await adapter.extract_price(verification_page)
             verification = {"status": "price_observed" if price else "price_not_found", "http_status": status,
                             "url": verification_page.url, "observed_at": datetime.now(timezone.utc).isoformat()}
             if price:
@@ -334,13 +349,19 @@ async def process_sku(
 
         # 类目价格快照命中时，无需创建 context 或打开 PDP。
         batch_key = adapter.batch_price_key(url)
-        if batch_prices and batch_key in batch_prices:
+        is_boulanger = platform.casefold() == "boulanger"
+        batch_offer = getattr(adapter, "batch_evidence", {}).get(batch_key)
+        if is_boulanger:
+            result.update({"Source URL": url, "Source Ref": batch_key})
+        if batch_prices and batch_key in batch_prices and (not is_boulanger or batch_offer):
             new_price, currency = batch_prices[batch_key]
             result["Price"] = new_price
             result["Currency"] = currency
             result["Status"] = "Success"
             result["Page Title"] = "Batch category snapshot"
-            result["Price_Trend"] = compute_price_trend(name, country, platform, new_price, hist)
+            if is_boulanger:
+                result.update(batch_offer)
+            result["Price_Trend"] = compute_price_trend(_quote_name(adapter, sku, result), country, platform, new_price, hist)
             print(f"  [ok/batch] {currency} {new_price} ({result['Price_Trend']})")
             await _observe_success(result, sku, hist, adapter, browser, source="batch_catalog")
             return result
@@ -381,7 +402,7 @@ async def process_sku(
                     result["Currency"] = currency
                     result["Status"] = "Success"
                     result["Page Title"] = "Direct API"
-                    result["Price_Trend"] = compute_price_trend(name, country, platform, new_price, hist)
+                    result["Price_Trend"] = compute_price_trend(_quote_name(adapter, sku, result), country, platform, new_price, hist)
                     print(f"  [ok/api] {currency} {new_price} ({result['Price_Trend']})")
                     await _observe_success(result, sku, hist, adapter, browser, context=ctx, source="direct_api")
                     return result
@@ -548,14 +569,25 @@ async def process_sku(
 
                 # 价格提取
                 stage = "extract_price"
-                price_data = await adapter.extract_price(page)
+                if is_boulanger:
+                    result.update({"Final URL": page.url, "Page Title": page_title, "Observation Source": "product_page"})
+                    offer, reason = await adapter.verified_product_offer(page, sku)
+                    if not offer:
+                        result["Status"] = f"Failed: {reason}"
+                        failure_reason = reason
+                        break
+                    result.update(offer)
+                    price_data = (offer["Price"], offer["Currency"])
+                else:
+                    price_data = await adapter.extract_price(page)
                 if price_data:
                     new_price, currency = price_data
                     result["Price"] = new_price
                     result["Currency"] = currency
                     result["Status"] = "Success"
-                    result["Page Title"] = (await page.title()) or ""
-                    result["Price_Trend"] = compute_price_trend(name, country, platform, new_price, hist)
+                    if not is_boulanger:
+                        result["Page Title"] = (await page.title()) or ""
+                    result["Price_Trend"] = compute_price_trend(_quote_name(adapter, sku, result), country, platform, new_price, hist)
                     print(f"  [ok] {currency} {new_price} ({result['Price_Trend']})")
                     await _observe_success(result, sku, hist, adapter, browser, page=page, context=ctx)
                     break
@@ -865,7 +897,8 @@ async def run() -> int:
 
     n_ok = sum(1 for r in results if r["Status"] == "Success")
     n_fail = len(results) - n_ok
-    n_batch = sum(1 for r in results if r["Page Title"] == "Batch category snapshot")
+    n_batch = sum(1 for r in results if r.get("Observation Source") == "batch_catalog"
+                  or r["Page Title"] == "Batch category snapshot")
     try:
         evidence = summarize()
     except Exception as exc:

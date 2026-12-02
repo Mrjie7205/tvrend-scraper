@@ -1,0 +1,60 @@
+"""少量真实页面的只读验收。运行结果写入日志，不进入价格、映射或发布流程。"""
+import asyncio
+import json
+
+from playwright.async_api import async_playwright
+
+from monitor_prices.adapters.boulanger import BoulangerAdapter
+from monitor_prices.boulanger_identity import product_ref
+
+
+SAMPLES = (
+    ("TCL", "65C8L", "TV TCL 65C89L", "1238872", True),
+    ("LG", "48C5", "TV OLED LG 48C5", "1220720", True),
+    ("LG", "50QNED85A", "TV LG 50QNED85A", "1220650", False),
+)
+
+
+async def run():
+    issues = []
+    adapter = BoulangerAdapter()
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        context = await browser.new_context(locale="fr-FR", timezone_id="Europe/Paris")
+        for brand, model, retail_title, ref, expected_offer in SAMPLES:
+            url = "https://www.boulanger.com/ref/" + ref
+            sku = {"brand": brand, "product_name": model, "reference_title": retail_title, "url": url}
+            page = await context.new_page()
+            try:
+                response = await page.goto(url, wait_until="domcontentloaded", timeout=35000)
+                if not response or not response.ok:
+                    raise RuntimeError(f"普通网页请求失败 HTTP {response.status if response else 'unknown'}")
+                await page.locator("h1").first.wait_for(state="visible", timeout=18000)
+                # 商品详情可能在 hydration 后才显示主购买区，沿用生产核价接口逐次检查。
+                for attempt in range(6):
+                    offer, reason = await adapter.verified_product_offer(page, sku)
+                    if offer or reason == "wrong_landing_page" or attempt == 5:
+                        break
+                    await page.wait_for_timeout(750)
+                result = {"ref": ref, "model": model, "landed": page.url, "reason": reason}
+                if offer:
+                    result.update(price=offer["Price"], seller=offer["Seller"],
+                                  condition=offer["Condition"], availability=offer["Availability"])
+                    if (product_ref(page.url) != ref or offer["Source Ref"] != ref
+                            or offer["Condition"] != "new" or offer["Availability"] != "in_stock"
+                            or not offer["Seller"] or not offer["Price"] > 0):
+                        issues.append(f"{model}: 商品证据不完整")
+                if expected_offer and not offer:
+                    issues.append(f"{model}: 样本没有可核验的新品报价 ({reason})")
+                if not expected_offer and product_ref(page.url) != ref and offer:
+                    issues.append(f"{model}: 分类跳转被错误接受")
+                print(json.dumps(result, ensure_ascii=False), flush=True)
+            finally:
+                await page.close()
+        await browser.close()
+    if issues:
+        raise SystemExit("\n".join(issues))
+
+
+if __name__ == "__main__":
+    asyncio.run(run())
