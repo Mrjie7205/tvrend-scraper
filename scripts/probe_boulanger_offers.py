@@ -15,6 +15,24 @@ SAMPLES = (
 )
 
 
+async def describe_http_error(response):
+    """用固定错误类别区分请求格式、服务和访问限制，不记录网页正文或用户标识。"""
+    if response is None:
+        return {"error_class": "no_http_response"}
+    body = (await response.body())[:12000].decode("utf-8", errors="replace").casefold()
+    for category, markers in (
+        ("request_headers", ("header or cookie too large", "request header fields too large",
+                             "invalid header", "malformed request")),
+        ("access_control", ("captcha", "access denied", "verify you are human", "security challenge",
+                            "unusual traffic", "accès refusé", "robot", "incapsula")),
+        ("service_unavailable", ("temporarily unavailable", "service unavailable", "maintenance")),
+        ("bad_request", ("bad request", "mauvaise requête", "requête incorrecte")),
+    ):
+        if any(marker in body for marker in markers):
+            return {"error_class": category}
+    return {"error_class": "unclassified_http_error"}
+
+
 async def run():
     issues = []
     adapter = BoulangerAdapter()
@@ -30,7 +48,8 @@ async def run():
                 if not response or not response.ok:
                     status = response.status if response else None
                     print(json.dumps({"ref": ref, "model": model, "landed": page.url,
-                                      "http_status": status, "reason": "http_error"}), flush=True)
+                                      "http_status": status, "reason": "http_error",
+                                      **(await describe_http_error(response))}), flush=True)
                     issues.append(f"{model}: HTTP {status}")
                     continue
                 await page.locator("h1").first.wait_for(state="visible", timeout=18000)
