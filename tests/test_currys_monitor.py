@@ -91,7 +91,8 @@ def test_batch_single_outlier_is_sent_to_pdp_without_rejecting_batch() -> None:
         },
     ]
     prices = {"1238818": (749.0, "EUR"), "1240585": (749.0, "EUR")}
-    hist = {"75X11L_FR_Boulanger": 3599.0, "55C6KPRO_FR_Boulanger": 749.0}
+    adapter.batch_evidence = {ref: {"Seller": "Boulanger"} for ref in prices}
+    hist = {"75X11L|1238818|boulanger_FR_Boulanger": 3599.0, "55C6KPRO|1240585|boulanger_FR_Boulanger": 749.0}
 
     assert _batch_price_outlier_keys(adapter, skus, prices, hist) == {"1238818"}
 

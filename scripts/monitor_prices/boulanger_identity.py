@@ -64,9 +64,10 @@ def _known_variant(brand, model, code):
             return bool(re.fullmatch(r"[1-9][A-Z]{1,3}", suffix))
     patterns = {
         "SAMSUNG": (r"(\d{2,3}S9)[0-5]([A-Z])", r"(\d{2,3}QN[789])[0-4]([A-Z])",
-                    r"(\d{2,3}M7)[024]([A-Z])", r"(\d{2,3}U80)(?:90|05)([A-Z])", r"(\d{2,3}F600)[05]()"),
+                    r"(\d{2,3}M7)[024]([A-Z])", r"(\d{2,3}U80)(?:90|05)([A-Z])",
+                    r"(\d{2,3}U700)[05]([A-Z])", r"(\d{2,3}F600)[05]"),
         "LG": (r"(\d{2,3}QNED8)[567]([A-Z])", r"(\d{2,3}QNED9)[03]([A-Z])",
-               r"(\d{2,3}QNED7)[01]([A-Z])"),
+               r"(\d{2,3}QNED7)[01]([A-Z])", r"(\d{2,3}QNED8)[04]([A-Z])"),
         "TCL": (r"(\d{2,3}[CPST]\d)9?([A-Z](?:PRO)?)",),
         "HISENSE": (r"(\d{2,3}[AEU]\d)9?([A-Z](?:PRO)?)",),
     }
@@ -93,6 +94,8 @@ def matches_product(sku, title):
     size = re.match(r"\d{2,3}", model)
     if size and sizes and set(sizes) != {size.group()}:
         return False
+    if size:
+        codes = {code for code in codes if re.match(r"\d{2,3}", code).group() == size.group()}
     if "BRAVIA" in model:
         # 明确的代际属于型号本身，禁止从 BRAVIA 8 II 回退到 BRAVIA 8。
         return model in codes

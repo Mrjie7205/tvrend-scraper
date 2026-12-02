@@ -2,10 +2,10 @@
 import asyncio
 import json
 
-from playwright.async_api import async_playwright
+from playwright.async_api import Error as PlaywrightError, async_playwright
 
 from monitor_prices.adapters.boulanger import BoulangerAdapter
-from monitor_prices.boulanger_identity import product_ref
+from monitor_prices.boulanger_identity import is_tv_facet, product_ref
 
 
 SAMPLES = (
@@ -28,7 +28,11 @@ async def run():
             try:
                 response = await page.goto(url, wait_until="domcontentloaded", timeout=35000)
                 if not response or not response.ok:
-                    raise RuntimeError(f"普通网页请求失败 HTTP {response.status if response else 'unknown'}")
+                    status = response.status if response else None
+                    print(json.dumps({"ref": ref, "model": model, "landed": page.url,
+                                      "http_status": status, "reason": "http_error"}), flush=True)
+                    issues.append(f"{model}: HTTP {status}")
+                    continue
                 await page.locator("h1").first.wait_for(state="visible", timeout=18000)
                 # 商品详情可能在 hydration 后才显示主购买区，沿用生产核价接口逐次检查。
                 for attempt in range(6):
@@ -46,9 +50,13 @@ async def run():
                         issues.append(f"{model}: 商品证据不完整")
                 if expected_offer and not offer:
                     issues.append(f"{model}: 样本没有可核验的新品报价 ({reason})")
-                if not expected_offer and product_ref(page.url) != ref and offer:
-                    issues.append(f"{model}: 分类跳转被错误接受")
+                if not expected_offer and (offer or reason != "wrong_landing_page" or not is_tv_facet(page.url)):
+                    issues.append(f"{model}: 未能验证失效商品跳转到分类页并被拒收")
                 print(json.dumps(result, ensure_ascii=False), flush=True)
+            except PlaywrightError as exc:
+                print(json.dumps({"ref": ref, "model": model, "landed": page.url,
+                                  "reason": type(exc).__name__}), flush=True)
+                issues.append(f"{model}: {type(exc).__name__}")
             finally:
                 await page.close()
         await browser.close()

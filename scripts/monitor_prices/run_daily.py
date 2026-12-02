@@ -37,6 +37,7 @@ from monitor_prices.core import (  # noqa: E402
     platform_in_scope,
 )
 from monitor_prices.checkpoint import reset_checkpoint, write_checkpoint  # noqa: E402
+from monitor_prices.boulanger_identity import matches_product  # noqa: E402
 from monitor_prices.prices_io import (  # noqa: E402
     append_prices,
     comparison_name,
@@ -353,6 +354,9 @@ async def process_sku(
         batch_offer = getattr(adapter, "batch_evidence", {}).get(batch_key)
         if is_boulanger:
             result.update({"Source URL": url, "Source Ref": batch_key})
+            # 同一 ref 可能被多个型号引用，使用缓存报价前须核对当前这一行。
+            if batch_offer and not matches_product(sku, batch_offer["Page Title"]):
+                batch_offer = None
         if batch_prices and batch_key in batch_prices and (not is_boulanger or batch_offer):
             new_price, currency = batch_prices[batch_key]
             result["Price"] = new_price
@@ -572,12 +576,13 @@ async def process_sku(
                 if is_boulanger:
                     result.update({"Final URL": page.url, "Page Title": page_title, "Observation Source": "product_page"})
                     offer, reason = await adapter.verified_product_offer(page, sku)
-                    if not offer:
+                    if not offer and reason != "price_not_found":
                         result["Status"] = f"Failed: {reason}"
                         failure_reason = reason
                         break
-                    result.update(offer)
-                    price_data = (offer["Price"], offer["Currency"])
+                    if offer:
+                        result.update(offer)
+                    price_data = (offer["Price"], offer["Currency"]) if offer else None
                 else:
                     price_data = await adapter.extract_price(page)
                 if price_data:

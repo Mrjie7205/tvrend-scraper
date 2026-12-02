@@ -62,6 +62,8 @@ def test_verified_positive_and_multiple_primary_prices():
     ("Sony", "65BRAVIA8", "TV OLED SONY 65BRAVIA8II 65 pouces", False),
     ("Sony", "65BRAVIA8II", "TV OLED SONY 65 BRAVIA 8 II 65 pouces", True),
     ("LG", "43QNED85B", "TV MINI LED LG 43QNED86B 43 pouces", True),
+    ("LG", "43QNED80A", "TV LED LG 43QNED84A 2025 (108cm)", True),
+    ("Samsung", "43U7000F", "TV LED SAMSUNG 43U7005F 43 pouces", True),
     ("Samsung", "77S90H", "TV OLED SAMSUNG TQ77S92H 77 pouces", True),
     ("TCL", "65C8L", "TV TCL 65C89L 65 pouces", True),
     ("TCL", "65C8L", "TV TCL 65C69L 65 pouces", False),
@@ -81,6 +83,11 @@ def test_batch_uses_own_card_ref_and_records_real_facet():
 def test_bare_registered_sku_cannot_override_pro_edition():
     sku = {"brand": "Hisense", "product_name": "65E7QPRO", "retail_sku": "65E79Q"}
     assert not matches_product(sku, "TV HISENSE 65E79Q 65 pouces")
+
+
+def test_retail_alias_cannot_override_size_in_model_code():
+    sku = {"brand": "LG", "product_name": "48C5", "retail_sku": "65C5"}
+    assert not matches_product(sku, "TV OLED LG 65C5 (2025)")
 
 
 def test_legacy_11_column_input_and_local_append_keep_history(tmp_path, monkeypatch):
