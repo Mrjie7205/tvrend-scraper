@@ -86,10 +86,21 @@ def test_rejected_batch_candidate_survives_full_monitor_chain(tmp_path, monkeypa
     baselines = {(sku["product_name"], country, channel, currency):
                  {"price": 100.0, "currency": currency, "observed_at": "2026-10-08T12:00:00+00:00",
                   "identity_precision": "model_country_platform_currency"} for sku in skus}
+    if channel == "Boulanger":
+        old_name = skus[0]["product_name"]
+        listing_name = old_name + "|1200000|boulanger"
+        legacy = {f"{listing_name}_{country}_{channel}": 100.0}
+        baselines = {(listing_name, country, channel, currency): baselines[old_name, country, channel, currency]}
 
     if guard.startswith("completeness"):
         async def catalogue(self, target):
             self.catalog_report = {"blocked": False, "complete": True}
+            if channel == "Boulanger":
+                return [SimpleNamespace(url=s["url"], price_hint_eur=candidate_price, extra={"offer_cards": [
+                    {"title": "TV LG " + s["product_name"], "price": candidate_price,
+                     "page_url": "https://www.boulanger.com/c/televiseur/brand~lg",
+                     "condition": "new", "availability": "in_stock", "seller": "Boulanger"}
+                ]}) for s in skus]
             return [SimpleNamespace(url=sku["url"], price_hint_eur=candidate_price) for sku in skus]
         monkeypatch.setattr(CurrysCatalogAdapter, "fetch_catalog_from_browser", catalogue)
         monkeypatch.setattr(BoulangerCatalogAdapter, "fetch_catalog", catalogue)
