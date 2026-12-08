@@ -1,0 +1,143 @@
+name: 英国 PriceRunner 密封交接
+
+on:
+  workflow_dispatch:
+    inputs:
+      from_day:
+        description: 可选，英国起始日 YYYY-MM-DD；默认回看两个日期
+        type: string
+      through_day:
+        description: 可选，英国截止日 YYYY-MM-DD；默认英国今天
+        type: string
+  schedule:
+    - cron: '37 4 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pricerunner-uk-daily
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    if: github.repository == 'Mrjie7205/tvrend-scraper' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.PRICERUNNER_DAILY_ENABLED == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    outputs:
+      from_day: ${{ steps.fetch.outputs.from_day }}
+      through_day: ${{ steps.fetch.outputs.through_day }}
+      attempt: ${{ steps.fetch.outputs.attempt }}
+      sha256: ${{ steps.fetch.outputs.sha256 }}
+      bytes: ${{ steps.fetch.outputs.bytes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 获取并加密原始日价证据
+        id: fetch
+        env:
+          PRICERUNNER_FETCH_IDS: ${{ secrets.PRICERUNNER_FETCH_IDS }}
+          PRICERUNNER_ENCRYPT_CERT_PEM: ${{ vars.PRICERUNNER_ENCRYPT_CERT_PEM }}
+          FROM_DAY: ${{ inputs.from_day }}
+          THROUGH_DAY: ${{ inputs.through_day }}
+        run: |
+          umask 077
+          python -u scripts/pricerunner_handoff.py --output "$RUNNER_TEMP/uk-handoff/batch.cms"
+      - name: 只向发布任务交接密文
+        uses: actions/upload-artifact@v4
+        with:
+          name: pricerunner-sealed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/uk-handoff/batch.cms
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: capture
+    if: github.repository == 'Mrjie7205/tvrend-scraper' && github.ref == 'refs/heads/main' && needs.capture.result == 'success'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: pricerunner-sealed-${{ github.run_id }}-${{ needs.capture.outputs.attempt }}
+          path: ${{ runner.temp }}/uk-sealed
+      - name: 核对密文并提交本次交接
+        id: publish
+        env:
+          FROM_DAY: ${{ needs.capture.outputs.from_day }}
+          THROUGH_DAY: ${{ needs.capture.outputs.through_day }}
+          CAPTURE_ATTEMPT: ${{ needs.capture.outputs.attempt }}
+          EXPECTED_SHA: ${{ needs.capture.outputs.sha256 }}
+          EXPECTED_BYTES: ${{ needs.capture.outputs.bytes }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          if [[ "$CAPTURE_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::当前尝试需要配套的采集回执，请重跑全部任务。"
+            exit 1
+          fi
+          python3 - <<'PY'
+          from datetime import date
+          import hashlib, json, os, re
+          from pathlib import Path
+          env = os.environ
+          start, end = env["FROM_DAY"], env["THROUGH_DAY"]
+          if any(date.fromisoformat(x).isoformat() != x for x in (start, end)) or start > end:
+              raise SystemExit("交接日期格式异常")
+          run, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
+          if not all(re.fullmatch(r"[1-9][0-9]*", x) for x in (run, attempt)):
+              raise SystemExit("运行身份无效")
+          sealed = Path(env["RUNNER_TEMP"]) / "uk-sealed/batch.cms"
+          size = sealed.stat().st_size
+          with sealed.open("rb") as stream:
+              digest = hashlib.sha256(stream.read()).hexdigest()
+          if size <= 0 or str(size) != env["EXPECTED_BYTES"] or digest != env["EXPECTED_SHA"]:
+              raise SystemExit("密文完整性校验失败")
+          manifest = dict(schema=1, source="pricerunner_uk_history", requested_from=start, requested_through=end,
+                          run_id=run, run_attempt=attempt, ciphertext_sha256=digest, ciphertext_bytes=size)
+          sealed.with_suffix(".json").write_text(json.dumps(manifest, sort_keys=True, indent=2)+"\n", encoding="utf-8")
+          PY
+          src="$RUNNER_TEMP/uk-sealed/batch"
+          prefix="handoffs/pricerunner/$THROUGH_DAY/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          title="PriceRunner handoff $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT [skip ci]"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for n in 1 2 3 4 5; do
+            git fetch --no-tags origin refs/heads/main
+            git checkout --detach --quiet FETCH_HEAD
+            if [[ -e "$prefix.cms" || -e "$prefix.json" ]]; then
+              cmp -s "$src.cms" "$prefix.cms" && cmp -s "$src.json" "$prefix.json" || { echo "::error::同一运行已有不同交接，停止发布。"; exit 1; }
+              sha="$(git log -1 --format=%H -- "$prefix.cms" "$prefix.json")"
+              [[ "$(git show -s --format=%s "$sha")" == "$title" ]] || { echo "::error::既有交接归属不符。"; exit 1; }
+              echo "commit=$sha" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            mkdir -p "$(dirname "$prefix")"
+            cp "$src.cms" "$prefix.cms"
+            cp "$src.json" "$prefix.json"
+            git add -- "$prefix.cms" "$prefix.json"
+            git commit --only -m "$title" -- "$prefix.cms" "$prefix.json"
+            sha="$(git rev-parse HEAD)"
+            if git push origin "HEAD:refs/heads/main"; then
+              echo "commit=$sha" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep "$((n * 3))"
+          done
+          echo "::error::分支竞争后提交仍未完成，密文保留在本次运行附件。"
+          exit 1
+      - name: PriceRunner handoff commit ${{ steps.publish.outputs.commit }}
+        run: echo 'Encrypted handoff committed'
