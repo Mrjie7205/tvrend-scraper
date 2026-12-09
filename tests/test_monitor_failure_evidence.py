@@ -25,12 +25,22 @@ SKU = {"brand": "TCL", "product_name": "55TEST", "country": "FR", "platform": "B
 
 
 def adapter(price=None):
-    return SimpleNamespace(platform_name="Boulanger", batch_price_key=lambda url: url,
+    chosen = SimpleNamespace(platform_name="Boulanger", batch_price_key=lambda url: url.rsplit("/", 1)[-1],
                            direct_price_enabled=False, navigation_wait_until="domcontentloaded",
                            is_unavailable_response=lambda status, url, final: status == 404,
                            is_dead_link=lambda title: False, cookie_accept_selectors=(), wait_selectors=(),
                            extract_price=AsyncMock(return_value=price), shared_context=False,
                            batch_price_enabled=False, locale_override=None)
+
+    async def verified_offer(page, sku):
+        observed = await chosen.extract_price(page)
+        if not observed:
+            return None, "price_not_found"
+        return {"Price": observed[0], "Currency": observed[1], "Page Title": "TCL 55TEST",
+                "Source Ref": "1000001", "Final URL": page.url, "Seller": "Boulanger"}, ""
+
+    chosen.verified_product_offer = verified_offer
+    return chosen
 
 
 class MonitorEvidenceTests(unittest.IsolatedAsyncioTestCase):
@@ -77,6 +87,15 @@ class MonitorEvidenceTests(unittest.IsolatedAsyncioTestCase):
         result = await self.run_sku(adapter((499.0, "EUR")))
         self.assertEqual("Success", result["Status"])
         capture.assert_not_awaited()
+
+    async def test_batch_quote_for_another_model_cannot_be_reused(self):
+        chosen = adapter((499.0, "EUR"))
+        chosen.batch_evidence = {"1000001": {"Page Title": "TCL 75TEST", "Price": 1999.0}}
+        self.stack.enter_context(patch.object(run_daily, "get_adapter", return_value=chosen))
+        result = await run_daily.process_sku(asyncio.Semaphore(1), object(), SKU, {},
+                                             batch_prices={"1000001": (1999.0, "EUR")})
+        self.assertEqual(result["Price"], 499.0)
+        self.assertEqual(result["Observation Source"], "product_page")
 
     async def test_http_errors_never_fall_through_to_price_selectors(self):
         capture = self.stack.enter_context(patch.object(run_daily, "capture_failure", new=AsyncMock()))

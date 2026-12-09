@@ -21,7 +21,7 @@ from typing import Iterable
 DEFAULT_KEEP_DAYS = 45
 
 # 列结构保持跟 TV_Price_Monitor 一致,便于历史数据无缝拼接
-PRICES_COLUMNS = (
+LEGACY_PRICES_COLUMNS = (
     "Date",
     "Time",
     "Brand",
@@ -34,6 +34,9 @@ PRICES_COLUMNS = (
     "Status",
     "Price_Trend",
 )
+EVIDENCE_COLUMNS = ("Source URL", "Final URL", "Source Ref", "Observation Source",
+                    "Seller", "Condition", "Availability")
+PRICES_COLUMNS = LEGACY_PRICES_COLUMNS + EVIDENCE_COLUMNS
 
 
 def _root() -> Path:
@@ -47,6 +50,19 @@ def channel_links_path() -> Path:
 
 def prices_csv_path() -> Path:
     return _root() / "raw" / "prices.csv"
+
+
+def _boulanger_catalog_titles(catalog_dir):
+    from .boulanger_identity import product_ref
+
+    titles = {}
+    for path in sorted(catalog_dir.glob("boulanger_fr_????????.csv"), reverse=True):
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            for row in csv.DictReader(stream):
+                ref, title = product_ref(row.get("url")), (row.get("raw_text") or "").strip()
+                if ref and title:
+                    titles.setdefault(ref, title)
+    return titles
 
 
 def load_active_skus() -> list[dict]:
@@ -63,6 +79,7 @@ def load_active_skus() -> list[dict]:
     total_rows = 0
     active_rows = 0
     skipped_no_url = 0
+    catalog_titles = None
     with src.open("r", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         for row in reader:
@@ -79,12 +96,21 @@ def load_active_skus() -> list[dict]:
             model_name = (row.get("model") or "").strip()
             # Elkjop 的 SKU 经常把尺寸与系列拆开；使用已匹配的尺寸化 model 避免不同尺寸被聚合去重。
             product_name = model_name if platform.lower() == "elkjop" else (sku_name or model_name)
+            evidence = {}
+            if platform.casefold() == "boulanger":
+                from .boulanger_identity import product_ref
+                if catalog_titles is None:
+                    catalog_titles = _boulanger_catalog_titles(src.parent.parent / "catalog")
+                product_name = model_name or sku_name
+                evidence = {"model": model_name, "retail_sku": sku_name,
+                            "reference_title": catalog_titles.get(product_ref(url), "")}
             out.append({
                 "brand": (row.get("brand") or "").strip(),
                 "product_name": product_name,
                 "country": (row.get("country") or "FR").strip().upper(),
                 "platform": platform,
                 "url": url,
+                **evidence,
             })
     if total_rows and active_rows and not out:
         raise RuntimeError(
@@ -96,6 +122,14 @@ def load_active_skus() -> list[dict]:
         f"(rows={total_rows}, active={active_rows}, no_url={skipped_no_url})"
     )
     return out
+
+
+def comparison_name(name, platform, ref="", seller=""):
+    if str(platform).casefold() != "boulanger":
+        return name
+    if not ref or not seller:
+        return ""
+    return f"{name}|{ref}|{str(seller).casefold().strip()}"
 
 
 def load_latest_historical_prices() -> dict[str, float]:
@@ -139,7 +173,10 @@ def load_latest_historical_prices() -> dict[str, float]:
                             continue
                     except (TypeError, ValueError):
                         continue
-                    key = f"{row.get('Product Name')}_{row.get('Country')}_{row.get('Platform')}"
+                    name = comparison_name(row.get("Product Name"), row.get("Platform"), row.get("Source Ref"), row.get("Seller"))
+                    if not name:
+                        continue
+                    key = f"{name}_{row.get('Country')}_{row.get('Platform')}"
                     if key not in latest_at or observed_at >= latest_at[key]:
                         latest_at[key] = observed_at
                         out[key] = price
@@ -188,9 +225,12 @@ def load_latest_historical_observations() -> dict[tuple[str, str, str, str], dic
                 currency = (row.get("Currency") or "").strip().upper()
                 if not currency:
                     continue
-                key = tuple((row.get(c) or "").strip() for c in ("Product Name", "Country", "Platform")) + (currency,)
+                name = comparison_name(row.get("Product Name"), row.get("Platform"), row.get("Source Ref"), row.get("Seller"))
+                if not name:
+                    continue
+                key = (name, (row.get("Country") or "").strip(), (row.get("Platform") or "").strip(), currency)
                 value = {"price": price, "currency": currency, "observed_at": stamp.isoformat() + "+00:00", "source_file": source.name,
-                         "identity_precision": "model_country_platform_currency"}
+                         "identity_precision": "listing_ref_seller_currency" if row.get("Source Ref") and row.get("Platform") == "Boulanger" else "model_country_platform_currency"}
                 if key not in latest or value["observed_at"] >= latest[key]["observed_at"]:
                     latest[key] = value
     return latest
@@ -225,6 +265,24 @@ def append_prices(rows: Iterable[dict]) -> None:
     path = prices_csv_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     write_header = not path.exists()
+    if not write_header:
+        # 本地旧 11 列价格文件先原子扩表，不能直接在旧表头后追加更宽的行。
+        with path.open(encoding="utf-8-sig", newline="") as src:
+            reader = csv.DictReader(src)
+            if tuple(reader.fieldnames or ()) == LEGACY_PRICES_COLUMNS:
+                from tempfile import NamedTemporaryFile
+                with NamedTemporaryFile(mode="w", encoding="utf-8-sig", newline="",
+                                        dir=path.parent, delete=False) as tmp:
+                    writer = csv.DictWriter(tmp, fieldnames=PRICES_COLUMNS)
+                    writer.writeheader()
+                    writer.writerows(reader)
+                upgraded = tmp.name
+            elif tuple(reader.fieldnames or ()) == PRICES_COLUMNS:
+                upgraded = None
+            else:
+                raise ValueError("价格文件表头无法识别")
+        if upgraded:
+            os.replace(upgraded, path)
     with path.open("a", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=PRICES_COLUMNS)
         if write_header:
