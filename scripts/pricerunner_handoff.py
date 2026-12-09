@@ -8,6 +8,7 @@ from decimal import Decimal
 from email.utils import parsedate_to_datetime
 import gzip
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -72,14 +73,18 @@ class RateGate:
     def __init__(self):
         self.condition = threading.Condition()
         self.next = 0.0
-        self.stopped = False
+        self.failure_reason = None
         self.requests = 0
+
+    @property
+    def stopped(self):
+        return self.failure_reason is not None
 
     def slot(self):
         with self.condition:
             while True:
                 if self.stopped:
-                    raise CaptureError("上游拒绝或响应异常，本批已停止")
+                    raise CaptureError(self.failure_reason)
                 delay = self.next - time.monotonic()
                 if delay <= 0:
                     self.next = time.monotonic() + 0.6
@@ -92,10 +97,14 @@ class RateGate:
             self.next = max(self.next, time.monotonic() + seconds)
             self.condition.notify_all()
 
-    def stop(self):
+    def stop(self, public_reason):
         with self.condition:
-            self.stopped = True
+            # pool.map 按输入顺序取结果：先被读到的等待者也应报告首个终止原因。
+            # 仅保存本模块生成的脱敏文本，不保留异常对象、源响应或请求 URL。
+            if not self.stopped:
+                self.failure_reason = public_reason
             self.condition.notify_all()
+            return self.failure_reason
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -168,13 +177,22 @@ class Client:
                             continue
                         if exc.code < 500 or attempt == 3:
                             raise CaptureError(f"PriceRunner HTTP {exc.code}，未发布部分批次") from None
+                except IncompleteRead:
+                    if attempt == 3:
+                        raise CaptureError("PriceRunner 响应读取中断，已用完重试") from None
                 except (TimeoutError, URLError, ConnectionError):
                     if attempt == 3:
                         raise CaptureError("PriceRunner 网络请求未完成") from None
                 time.sleep(2**attempt)
+        except CaptureError as exc:
+            reason = str(exc)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            reason = "PriceRunner 响应 JSON 格式无效"
+        except (ValueError, KeyError, TypeError, ArithmeticError):
+            reason = "PriceRunner 响应字段格式校验失败"
         except Exception:
-            self.gate.stop()
-            raise
+            reason = "PriceRunner 响应处理失败"
+        raise CaptureError(self.gate.stop(reason)) from None
 
 
 def capture(path, client, products, merchants, begin, end, run, attempt):

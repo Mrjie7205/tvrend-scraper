@@ -1,14 +1,17 @@
 """用虚构标识、隔离证书与固定响应核实公库交接，不访问来源站。"""
 from datetime import date
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from email.message import Message
 import gzip
+from http.client import IncompleteRead
 import io
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 from urllib.error import HTTPError
 
 import pytest
@@ -91,6 +94,94 @@ def test_three_attempts_then_refusal(monkeypatch):
     with pytest.raises(h.CaptureError,match="429"):
         c.fetch(("101","202"))
     assert waits==[120,120] and c.gate.stopped
+
+
+def test_first_fatal_reason_reaches_all_waiters_without_any_more_requests(monkeypatch):
+    client = h.Client(BEGIN, BEGIN)
+    in_request = threading.Event()
+    both_waiting = threading.Event()
+    waiters = set()
+    wait = client.gate.condition.wait
+
+    def observe_wait(timeout=None):
+        waiters.add(threading.get_ident())  # RateGate 已持有 condition 锁
+        if len(waiters) == 2:
+            both_waiting.set()
+        return wait(timeout)
+
+    def forbidden(*args, **kwargs):
+        in_request.set()
+        assert both_waiting.wait(5)
+        raise http_error(403)
+
+    monkeypatch.setattr(client.gate.condition, "wait", observe_wait)
+    monkeypatch.setattr(client, "open", forbidden)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        source = pool.submit(client.fetch, ("101", "202"))
+        assert in_request.wait(5)
+        client.gate.defer(60)
+        queued = [pool.submit(client.fetch, ("103", "204")) for _ in range(2)]
+        # 先读等待者，复现旧版 pool.map 盖住真正错误的顺序。
+        for future in [*queued, source]:
+            with pytest.raises(h.CaptureError) as error:
+                future.result(timeout=5)
+            assert str(error.value) == "PriceRunner HTTP 403，未发布部分批次"
+    assert client.gate.requests == 1
+    assert client.gate.stop("PriceRunner 网络请求未完成") == "PriceRunner HTTP 403，未发布部分批次"
+
+
+def test_short_read_retries_then_retains_the_complete_original_response(monkeypatch):
+    client = h.Client(BEGIN, BEGIN)
+    class Broken(Response):
+        def read(self, *args):
+            raise IncompleteRead(b"private-partial-content", 12345)
+    replies = iter([Broken(raw()), Broken(raw()), Response(raw())])
+    calls, delays = [], []
+    monkeypatch.setattr(client.gate, "slot", lambda: calls.append(1))
+    monkeypatch.setattr(client, "open", lambda *a, **kw: next(replies))
+    monkeypatch.setattr(h.time, "sleep", delays.append)
+    row = client.fetch(("101", "202"))
+    assert len(calls) == row["attempts"] == 3 and delays == [2, 4]
+    assert row["body"] == h.trimmed_response(raw(), "101", "202", BEGIN, BEGIN)
+    assert not client.gate.stopped
+
+
+@pytest.mark.parametrize(("issue", "reason", "expected_attempts"), [
+    ("short_read", "PriceRunner 响应读取中断，已用完重试", 3),
+    ("network", "PriceRunner 网络请求未完成", 3),
+    ("json", "PriceRunner 响应 JSON 格式无效", 1),
+    ("timestamp", "PriceRunner 响应字段格式校验失败", 1),
+    ("wrong_merchant", "逐店响应身份不符", 1),
+    ("unknown", "PriceRunner 响应处理失败", 1),
+])
+def test_failure_categories_do_not_reveal_input_or_exception_details(monkeypatch, issue, reason, expected_attempts):
+    client = h.Client(BEGIN, BEGIN)
+    marker = "https://private.invalid/credential-12345"
+    calls, delays = [], []
+    def reply(*args, **kwargs):
+        calls.append(1)
+        if issue == "short_read":
+            raise IncompleteRead(marker.encode(), 12345)
+        if issue == "network":
+            raise h.URLError(marker)
+        if issue == "unknown":
+            raise RuntimeError(marker)
+        if issue == "json":
+            stream = Response(raw())
+            stream.seek(0); stream.truncate(); stream.write(marker.encode()); stream.seek(0)
+            return stream
+        value = raw()
+        value["history"][0]["timestamp" if issue == "timestamp" else "merchantId"] = marker
+        return Response(value)
+    monkeypatch.setattr(client.gate, "slot", lambda: None)
+    monkeypatch.setattr(client, "open", reply)
+    monkeypatch.setattr(h.time, "sleep", delays.append)
+    with pytest.raises(h.CaptureError) as error:
+        client.fetch(("101", "202"))
+    assert str(error.value) == client.gate.failure_reason == reason
+    assert error.value.__context__ is None
+    assert len(calls) == expected_attempts
+    assert delays == ([2, 4] if expected_attempts == 3 else [])
 
 
 def test_payload_captures_discovery_missing_and_known_merchant_only(tmp_path):
