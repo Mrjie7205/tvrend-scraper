@@ -12,6 +12,14 @@
 
 渠道:Boulanger(FR)、Currys(GB)、Elkjop(NO)。Amazon(DE/GB/IT/ES) 走独立 daily catalog 链路。每个渠道一个 adapter,新增渠道只需加一个 adapter。
 
+## 英国 PriceRunner 的每日密封交接
+
+主采集为 04:37 UTC。开启仓库变量 `PRICERUNNER_DAILY_ENABLED=true` 后，Boulanger、Currys、Elkjop 的主分支定时任务完成时会检查当天交接；守护另外在 12:17、20:47 UTC 检查一次。GitHub 可能延迟创建定时运行，这些时间是计划时刻。守护不读取商户名单、价格、密钥或上游附件。
+
+守护以 GitHub 记录的本次运行创建时刻确定应检查的英国日期。04:37 UTC 前仍检查上一采价日。缺交接时，它向本仓 `main` 的 `pricerunner-daily.yml` 排入带 `automatic_day` 的任务。原采集流程在同一互斥组内再次读取最新 `main`，逐项核对该日期的两个文件、密文长度和 SHA-256、成功运行和实际发布提交的 Git 对象。已通过便跳过实抓。失败运行不能占用当日名额，后续信号可重试；排队跨午夜也保持原截止日和两日回看窗口。
+
+人工复核历史时，运行“英国 PriceRunner 密封交接”，填写原有 `from_day`、`through_day` 并留空 `automatic_day`，即可按指定日期重新抓取。手动运行“英国 PriceRunner 每日调度守护”只检查并在运行摘要列出结论，即使缺少交接也不会派发采集。
+
 ## 目录
 
 ```

@@ -1,4 +1,5 @@
 name: 英国 PriceRunner 密封交接
+run-name: ${{ inputs.automatic_day && format('PriceRunner daily {0}', inputs.automatic_day) || '英国 PriceRunner 密封交接' }}
 
 on:
   workflow_dispatch:
@@ -8,6 +9,9 @@ on:
         type: string
       through_day:
         description: 可选，英国截止日 YYYY-MM-DD；默认英国今天
+        type: string
+      automatic_day:
+        description: 日调度守护专用；普通人工重查留空
         type: string
   schedule:
     - cron: '37 4 * * *'
@@ -21,8 +25,40 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    if: github.repository == 'Mrjie7205/tvrend-scraper' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && !inputs.automatic_day) || vars.PRICERUNNER_DAILY_ENABLED == 'true')
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+      day: ${{ steps.check.outputs.day }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/pricerunner_schedule.py
+          sparse-checkout-cone-mode: false
+      - name: 在全流程互斥组内重新核对最新 main
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTOMATIC_DAY: ${{ inputs.automatic_day }}
+          FROM_DAY: ${{ inputs.from_day }}
+          THROUGH_DAY: ${{ inputs.through_day }}
+        run: |
+          if [[ -n "$AUTOMATIC_DAY" && ( -n "$FROM_DAY" || -n "$THROUGH_DAY" ) ]]; then
+            echo "::error::自动日期与人工日期窗口不能同时传入。"
+            exit 1
+          fi
+          python3 scripts/pricerunner_schedule.py producer
+
   capture:
-    if: github.repository == 'Mrjie7205/tvrend-scraper' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.PRICERUNNER_DAILY_ENABLED == 'true'))
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 240
     outputs:
@@ -45,7 +81,7 @@ jobs:
           PRICERUNNER_FETCH_IDS: ${{ secrets.PRICERUNNER_FETCH_IDS }}
           PRICERUNNER_ENCRYPT_CERT_PEM: ${{ vars.PRICERUNNER_ENCRYPT_CERT_PEM }}
           FROM_DAY: ${{ inputs.from_day }}
-          THROUGH_DAY: ${{ inputs.through_day }}
+          THROUGH_DAY: ${{ needs.plan.outputs.day || inputs.through_day }}
         run: |
           umask 077
           python -u scripts/pricerunner_handoff.py --output "$RUNNER_TEMP/uk-handoff/batch.cms"
