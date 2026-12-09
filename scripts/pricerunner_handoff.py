@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from email.utils import parsedate_to_datetime
 import gzip
 import hashlib
@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 ENDPOINT = "https://www.pricerunner.com/uk/api/product-information-edge-rest/public/pricehistory/product"
 LONDON = ZoneInfo("Europe/London")
 SOURCE = "pricerunner_uk_history"
+REJECTED_HISTORY = "rejectedPriceHistory"
 
 
 class CaptureError(Exception):
@@ -123,29 +124,53 @@ def retry_delay(header):
     return max(65, delay)
 
 
+def valid_pence(value):
+    """量化只用于检验等值，返回的来源行始终保留原始金额。"""
+    if type(value) not in (int, float, Decimal, str):
+        return False
+    try:
+        amount = Decimal(str(value))
+        return amount.is_finite() and amount > 0 and amount == amount.quantize(Decimal("0.01"))
+    except DecimalException:
+        return False
+
+
+def reject_json_constant(_):
+    # 裸 NaN / Infinity 不是合法 JSON，不能将其改写为字符串再封装。
+    raise CaptureError("PriceRunner 响应 JSON 格式无效")
+
+
 def trimmed_response(body, pid, mid, begin, end):
     if (not isinstance(body, dict) or str(body.get("productId")) != pid or
             not isinstance(body.get("merchants"), list) or not isinstance(body.get("history"), list)):
         raise CaptureError("响应商品身份或字段异常")
+    if REJECTED_HISTORY in body:
+        raise CaptureError("来源响应含交接保留字段")
     if body["history"] and body.get("currencyCode") != "GBP":
         raise CaptureError("英国响应币种不符")
     for merchant in body["merchants"]:
         if not isinstance(merchant, dict) or not re.fullmatch(r"[0-9]+", str(merchant.get("id"))):
             raise CaptureError("商户发现响应异常")
     retained = []
+    rejected = []
     for row in body["history"]:
         if not isinstance(row, dict) or (mid and str(row.get("merchantId")) != mid):
             raise CaptureError("逐店响应身份不符")
+        if mid and (("productId" in row and str(row["productId"]) != pid) or
+                    ("currencyCode" in row and row["currencyCode"] != "GBP")):
+            raise CaptureError("逐店响应商品身份或币种不符")
         stamp = datetime.fromisoformat(str(row["timestamp"]).replace("Z", "+00:00"))
         if stamp.tzinfo is None:
             raise CaptureError("来源缺少观察时区")
         if begin <= stamp.astimezone(LONDON).date() <= end:
-            if mid:
-                amount = Decimal(str(row["price"]))
-                if not amount.is_finite() or amount <= 0 or amount != amount.quantize(Decimal("0.01")):
-                    raise CaptureError("英国来源不是有效便士金额")
-            retained.append(row)
-    return {**body, "history": retained}
+            if mid and not valid_pence(row.get("price")):
+                rejected.append(row)
+            else:
+                retained.append(row)
+    result = {**body, "history": retained}
+    if rejected:
+        result[REJECTED_HISTORY] = rejected
+    return result
 
 
 class Client:
@@ -166,7 +191,8 @@ class Client:
                     with self.open(req, timeout=30) as response:
                         if response.headers.get_content_type() != "application/json":
                             raise CaptureError("上游未返回日价 JSON")
-                        body = trimmed_response(json.load(response, parse_float=Decimal), pid, mid, self.begin, self.end)
+                        body = trimmed_response(json.load(response, parse_float=Decimal, parse_constant=reject_json_constant),
+                                                pid, mid, self.begin, self.end)
                     return dict(product_id=pid, merchant_id=mid, status=200, attempts=attempt, body=body)
                 except HTTPError as exc:
                     with exc:
@@ -201,6 +227,7 @@ def capture(path, client, products, merchants, begin, end, run, attempt):
     allowed = set(merchants)
     pairs = []
     count = 0
+    rejected_count = 0
     first = True
     with path.open("xb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=6) as gz:
         gz.write((numeric_json(metadata)[:-1] + ',"responses":[').encode())
@@ -224,11 +251,16 @@ def capture(path, client, products, merchants, begin, end, run, attempt):
                 append(entry)
                 if entry["body"]:
                     count += len(entry["body"]["history"])
+                    rejected_count += len(entry["body"].get(REJECTED_HISTORY, ()))
                 if i * 4 // len(pairs) != (i-1) * 4 // len(pairs):
                     print("逐店采集进度 {}%。".format(25*(i*4//len(pairs))), flush=True)
         if not count:
             raise CaptureError("本批期间未取得有效逐店日价，未发布")
-        gz.write(('],"request_count":' + str(client.gate.requests) + "}").encode())
+        trailer = '],"request_count":' + str(client.gate.requests)
+        # 旧接收器会拒绝不认识的顶层字段，避免忽略隔离区。正常回执不增加字段。
+        if rejected_count:
+            trailer += ',"rejected_price_count":' + str(rejected_count)
+        gz.write((trailer + "}").encode())
 
 
 def encrypt(plaintext, certificate, output):

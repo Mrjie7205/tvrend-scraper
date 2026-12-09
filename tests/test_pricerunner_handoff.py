@@ -211,12 +211,149 @@ def test_authenticated_cms_round_trip_and_wrong_key(tmp_path):
                         "-nodes","-days","1","-subj","/CN=test.invalid"],check=True,capture_output=True)
         return key,cert
     key,cert=generate("one");other_key,other_cert=generate("two")
-    plain=tmp_path/"proof";plain.write_bytes(gzip.compress(b'{"fictional":123.40}'))
+    plain=tmp_path/"proof"
+    capture_fixture(plain,[price_row("0.009",offerId="synthetic-quarantined")])
     sealed=tmp_path/"proof.cms";h.encrypt(plain,cert,sealed)
     def decrypt(key,cert):
         return subprocess.run(["openssl","cms","-decrypt","-binary","-inform","DER","-in",str(sealed),
                                "-recip",str(cert),"-inkey",str(key)],capture_output=True)
-    assert decrypt(key,cert).stdout==plain.read_bytes() and decrypt(other_key,other_cert).returncode!=0
+    opened=decrypt(key,cert)
+    assert opened.returncode==0 and opened.stdout==plain.read_bytes() and decrypt(other_key,other_cert).returncode!=0
+    packet=json.loads(gzip.decompress(opened.stdout),parse_float=Decimal)
+    assert packet["rejected_price_count"]==2
+    for entry in packet["responses"][1:]:
+        assert entry["body"]["rejectedPriceHistory"]==[price_row("0.009",offerId="synthetic-quarantined",merchantId=int(entry["merchant_id"]))]
     content=sealed.read_bytes()
     sealed.write_bytes(content[:-1]+bytes([content[-1]^1]))
     assert decrypt(key,cert).returncode!=0
+
+
+def price_row(value, **extra):
+    return {"merchantId": 202, "timestamp": "2026-07-01T23:01:00Z", "price": value, **extra}
+
+
+@pytest.mark.parametrize("value", [Decimal("123.456"), "0.001", 0, -1, "", "not a price",
+                                    "NaN", "Infinity", None, True, [], {}, Decimal("1e100")])
+def test_one_bad_amount_preserves_complete_row_without_rewriting_accepted_neighbours(value):
+    before = price_row(Decimal("123.400"), offerId="same-precision")
+    bad = price_row(value, offerId="bad", context={"original": ["marker", 4]})
+    missing = price_row(None, offerId="absent")
+    del missing["price"]
+    after = price_row("129.90")
+    outside = price_row(value, timestamp="2026-07-01T22:59:59Z")
+    source = {**raw(), "history":[before, bad, outside, missing, after]}
+    kept = h.trimmed_response(source, "101", "202", BEGIN, BEGIN)
+    assert kept["history"] == [before, after]
+    assert kept["rejectedPriceHistory"] == [bad, missing]
+    assert source["history"] == [before, bad, outside, missing, after]
+    assert '"price":123.400' in h.numeric_json(kept) and kept["history"][1]["price"]=="129.90"
+
+
+@pytest.mark.parametrize("change", [
+    {"merchantId": 404}, {"productId": 999}, {"currencyCode":"EUR"},
+    {"timestamp":"2026-07-02"}, {"timestamp":"not-a-date"},
+])
+def test_bad_amount_cannot_mask_wrong_identity_date_or_currency(change):
+    c=h.Client(BEGIN,BEGIN)
+    c.open=lambda *a,**kw: Response({**raw(),"history":[price_row("bad",**change)]})
+    with pytest.raises(h.CaptureError):
+        c.fetch(("101","202"))
+    assert c.gate.stopped
+
+
+@pytest.mark.parametrize("mid", ["","202"])
+def test_reserved_field_from_source_is_rejected_even_when_empty(mid):
+    with pytest.raises(h.CaptureError, match="保留字段"):
+        h.trimmed_response({**raw(), "rejectedPriceHistory":[]}, "101", mid, BEGIN, BEGIN)
+
+
+@pytest.mark.parametrize("constant", [b"NaN", b"Infinity", b"-Infinity"])
+def test_non_json_numeric_literal_is_a_malformed_response(constant):
+    c=h.Client(BEGIN,BEGIN)
+    reply=Response({**raw(),"history":[price_row("synthetic-number")]})
+    data=reply.getvalue().replace(b'"synthetic-number"',constant)
+    reply=io.BytesIO(data)
+    reply.headers=Message();reply.headers["Content-Type"]="application/json"
+    c.open=lambda *a,**kw:reply
+    with pytest.raises(h.CaptureError,match="响应 JSON 格式无效"):
+        c.fetch(("101","202"))
+    assert c.gate.stopped
+
+
+def fixture_client(bad, accepted=True):
+    """两个虚构商户；仅替换 HTTP，继续使用正式响应解析、筛选和封装。"""
+    from urllib.parse import parse_qs, urlsplit
+    c=h.Client(BEGIN,BEGIN)
+    def counted_slot():
+        c.gate.requests+=1
+    c.gate.slot=counted_slot
+    def reply(req, **kwargs):
+        mid=parse_qs(urlsplit(req.full_url).query).get("merchantId",[""])[0]
+        body={**raw(),"merchants":[{"id":202},{"id":203}]}
+        if mid:
+            keep=[price_row(Decimal("123.40"),merchantId=int(mid))] if accepted else []
+            rejected=[{**row,"merchantId":int(mid)} for row in bad]
+            body["history"]=keep+rejected
+        return Response(body)
+    c.open=reply
+    return c
+
+
+def capture_fixture(path, bad):
+    h.capture(path,fixture_client(bad),["101"],["202","203"],BEGIN,BEGIN,"100","1")
+
+
+def test_quarantine_count_is_private_and_matches_all_merchant_rows(tmp_path,capsys):
+    private_marker="original-private-fixture-value"
+    path=tmp_path/"payload.gz"
+    bad=[price_row("0.009",offerId="not-rounded"),price_row(private_marker,detail={"source":private_marker})]
+    capture_fixture(path,bad)
+    data=json.loads(gzip.decompress(path.read_bytes()),parse_float=Decimal)
+    assert type(data["rejected_price_count"]) is int and data["rejected_price_count"]==4
+    assert data["request_count"]==3
+    discovery,*shops=data["responses"]
+    assert "rejectedPriceHistory" not in discovery["body"]
+    for shop in shops:
+        mid=int(shop["merchant_id"])
+        assert shop["body"]["history"]==[price_row(Decimal("123.40"),merchantId=mid)]
+        assert shop["body"]["rejectedPriceHistory"]==[{**row,"merchantId":mid} for row in bad]
+    logs=capsys.readouterr()
+    assert private_marker not in logs.out+logs.err and "rejected_price_count" not in logs.out+logs.err
+
+
+def test_clean_capture_matches_legacy_layout_byte_for_byte(tmp_path):
+    path=tmp_path/"payload.gz"
+    capture_fixture(path,[])
+    seed={**raw(),"merchants":[{"id":202},{"id":203}]}
+    discovery={**seed,"history":seed["history"][:1]}
+    def original_entry(mid,body):
+        return dict(product_id="101",merchant_id=mid,status=200,attempts=1,body=body)
+    entries=[original_entry("",discovery)]
+    for mid in ("202","203"):
+        entries.append(original_entry(mid, {**seed,"history":[price_row(Decimal("123.40"),merchantId=int(mid))]}))
+    expected=dict(schema=1,source="pricerunner_uk_history",region="UK",requested_from=BEGIN.isoformat(),requested_through=BEGIN.isoformat(),
+                  run_id="100",run_attempt="1",products=["101"],merchants=["202","203"],responses=entries,request_count=3)
+    legacy_json=h.numeric_json(expected).encode()
+    out=io.BytesIO()
+    with gzip.GzipFile(filename="",mode="wb",fileobj=out,mtime=0,compresslevel=6) as gz:
+        gz.write(legacy_json)
+    assert gzip.decompress(path.read_bytes())==legacy_json and path.read_bytes()==out.getvalue()
+
+
+def test_only_invalid_observations_do_not_produce_a_successful_handoff(tmp_path,monkeypatch):
+    args=["collector","--output",str(tmp_path/"sealed/batch.cms")]
+    monkeypatch.setattr(sys,"argv",args)
+    for k,v in {"PRICERUNNER_FETCH_IDS":'{"products":["101"],"merchants":["202","203"]}',
+                "PRICERUNNER_ENCRYPT_CERT_PEM":"not-used-by-test","FROM_DAY":str(BEGIN),"THROUGH_DAY":str(BEGIN),
+                "GITHUB_RUN_ID":"100","GITHUB_RUN_ATTEMPT":"1","RUNNER_TEMP":str(tmp_path),
+                "GITHUB_OUTPUT":str(tmp_path/"outputs")}.items():
+        monkeypatch.setenv(k,v)
+    client=fixture_client([price_row("0.001")],accepted=False)
+    def probe_only(plain,cert,output):
+        assert plain.name=="probe", "全无有效观察时不得加密发布数据"
+        output.write_bytes(b"probe")
+    monkeypatch.setattr(h,"Client",lambda *args:client)
+    monkeypatch.setattr(h,"encrypt",probe_only)
+    with pytest.raises(h.CaptureError,match="未取得有效逐店日价"):
+        h.main()
+    assert list(tmp_path.iterdir())==[]
