@@ -1,0 +1,66 @@
+name: 英国 PriceRunner 每日调度守护
+
+on:
+  # 这些原有渠道都实际每日运行；即使某次渠道抓取失败，完成事件仍可唤醒独立检查。
+  workflow_run:
+    workflows: ['Daily Price Monitor - Boulanger', 'Daily Price Monitor - Currys', 'Daily Price Monitor - Elkjop']
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '17 12 * * *'
+    - cron: '47 20 * * *'
+  # 手动提供只读演练入口；没有当日回执时也不会发起采价。
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pricerunner-uk-watchdog
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'Mrjie7205/tvrend-scraper' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.PRICERUNNER_DAILY_ENABLED == 'true') &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'schedule' && github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == 'Mrjie7205/tvrend-scraper' &&
+        contains(fromJSON('[".github/workflows/daily-monitor.yml",".github/workflows/daily-monitor-currys.yml",".github/workflows/daily-monitor-elkjop.yml"]'), github.event.workflow_run.path)))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+      day: ${{ steps.check.outputs.day }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 使用本工作流所在的 main 提交；不检出上游调用者的提交，也不读取上游附件。
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/pricerunner_schedule.py
+          sparse-checkout-cone-mode: false
+      - name: 核对英国采价日及已有交接
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/pricerunner_schedule.py watchdog
+
+  dispatch:
+    needs: check
+    if: github.event_name != 'workflow_dispatch' && needs.check.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: 向本公库主分支原采集流程排一张带日期的票
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAY: ${{ needs.check.outputs.day }}
+        run: |
+          jq -n --arg day "$DAY" '{ref:"main",inputs:{automatic_day:$day}}' | \
+            gh api --method POST repos/Mrjie7205/tvrend-scraper/actions/workflows/pricerunner-daily.yml/dispatches --input -
