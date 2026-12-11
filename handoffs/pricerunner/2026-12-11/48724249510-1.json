@@ -1,0 +1,10 @@
+{
+  "ciphertext_bytes": 231433,
+  "ciphertext_sha256": "932f70a630e473fdd21c17f5f002f8da8c9d8d733e615c86d513695424805197",
+  "requested_from": "2026-12-09",
+  "requested_through": "2026-12-11",
+  "run_attempt": "1",
+  "run_id": "48724249510",
+  "schema": 1,
+  "source": "pricerunner_uk_history"
+}
