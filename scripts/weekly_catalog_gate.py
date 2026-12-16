@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from urllib.parse import urlsplit
 
 from price_publication import _validate_origin
 
@@ -66,6 +67,12 @@ def validate(path, market, start, end):
             if not start <= observed <= end or observed.astimezone(timezone.utc).strftime("%Y%m%d") != path.stem[-8:]:
                 raise ValueError("目录日期和本轮真实观测时间不符")
             url = row["url"].strip()
+            site = {"boulanger_fr": "boulanger.com", "currys_gb": "currys.co.uk", "elkjop_no": "elkjop.no"}.get(market)
+            item = urlsplit(url)
+            if site and (item.scheme != "https" or item.netloc not in {site, "www." + site}):
+                raise ValueError("商品链接不属于本渠道")
+            if market == "currys_gb" and (row.get("currency") != "GBP" or not row.get("price_local", "").strip() and row.get("price_hint_eur", "").strip()):
+                raise ValueError("英国新目录缺少英镑原币依据")
             if not url or url in seen or not row["raw_text"].strip():
                 raise ValueError("目录缺商品身份或商品链接重复")
             seen.add(url)
@@ -123,10 +130,14 @@ def publish(market, folder):
     # 固定每个文件的原始 Git 对象，接受其他分区已经推进的主线。
     def version(rev):
         return git("ls-tree", rev, "--", target.as_posix())
+    if target.parent.is_symlink() or target.is_symlink():
+        raise ValueError("不允许目录重定向")
     original = version(expected["headSha"])
     for _ in range(4):
         git("fetch", "--quiet", "--no-tags", "origin", "refs/heads/main")
         git("checkout", "--quiet", "--detach", "FETCH_HEAD")
+        if target.parent.is_symlink() or target.is_symlink():
+            raise ValueError("不允许目录重定向")
         if target.exists() and checksum(target) == evidence["sha256"]:
             print("本轮目录已在正式主线，重复接收无需写入")
             return

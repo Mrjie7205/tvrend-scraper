@@ -18,6 +18,7 @@ DOM 关键点:
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 from typing import Sequence
 
@@ -235,6 +236,7 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
                     stage='catalog_navigation', reason='http_error',
                     url=url, http_status=status, adapter=self,
                 )
+                self.incomplete = True
                 return 0
         except Exception as e:
             await capture_catalog_failure(
@@ -242,6 +244,7 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
                 stage='catalog_navigation', reason='navigation_error',
                 url=url, error=e, adapter=self,
             )
+            self.incomplete = True
             print(f"    goto 失败: {str(e)[:80]}")
             return 0
         await asyncio.sleep(1.5)
@@ -264,6 +267,7 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
                 stage='catalog_extraction', reason='extraction_error',
                 url=url, error=e, adapter=self,
             )
+            self.incomplete = True
             print(f"    JS 抓取失败: {str(e)[:80]}")
             return 0
 
@@ -294,6 +298,7 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
         self.offer_cards = {}
         self.bad_requests = 0
         self.blocked_status = None
+        self.incomplete = False
         by_url: dict[str, list[tuple[str, str]]] = {}
         for brand in BRAND_FACETS:
             print(f"[catalog/Boulanger] === brand={brand} ===")
@@ -303,6 +308,9 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
                 if self.blocked_status:
                     raise RuntimeError(f"Boulanger 类目访问中止 HTTP {self.blocked_status}，拒绝残缺目录")
                 print(f"    numPage={pg}: 新增 {n_added} URL(累计 {len(by_url)})")
+                # 周度全量匹配会替换渠道清单，分页失败不能等同于正常末页。
+                if self.incomplete and os.environ.get("REQUIRE_FULL_WEEKLY_CATALOG") == "1":
+                    raise RuntimeError("Boulanger 周目录分页采集失败，保留上一份目录")
                 if n_added == 0 and pg > 1:
                     break  # 这一页没新增 → 该品牌翻完了
         print(f"[catalog/Boulanger] 5 品牌 × 分页跑完,共 {len(by_url)} 个 URL")
