@@ -96,7 +96,7 @@ _JS_EXTRACT = r"""
     try {
       const parsed = new URL(href, window.location.origin);
       if (parsed.hostname !== window.location.hostname) return '';
-      const match = parsed.pathname.match(/^\/ref\/(\d+)/i);
+      const match = parsed.pathname.match(/^\/ref\/(\d+)\/?$/i);
       if (!match) return '';
       return `${parsed.origin}/ref/${match[1]}${parsed.search || ''}`;
     } catch (_) {
@@ -166,7 +166,26 @@ _JS_EXTRACT = r"""
     const priceEl = mainCandidates.find(isCurrent) ||
       fallbackCandidates.find(el => isCurrent(el) && el.children.length === 0);
     if (priceEl) price = (priceEl.innerText || '').trim().replace(/\n/g, ' ');
-    out.push({href, text, price});
+    // 用于每日采价的字段必须来自同一主卡，不能使用备选推荐、月供或多卖家起售价。
+    const buyBox = card.querySelector('.product-list__product-price-main, .price__main');
+    const primary = [...new Set(mainCandidates.filter(el => isCurrent(el) && el.offsetParent !== null))];
+    const field = selector => {
+      const el = card.querySelector(selector);
+      return (el?.getAttribute('content') || el?.getAttribute('href') || el?.innerText || '').trim();
+    };
+    const label = (field('[itemprop="itemCondition"]') + ' ' +
+      field('[class*="condition"], [class*="product-state"]') + ' ' + (buyBox?.innerText || ''));
+    const newOffer = /\b(?:NewCondition|neuf|neuve)\b/i.test(label) &&
+      !/occasion|reconditionn|seconde vie|exposition/i.test(label + ' ' + text);
+    const availability = field('[itemprop="availability"], [class*="availability"], [class*="stock"]');
+    const cart = [...card.querySelectorAll('button:not(:disabled):not([aria-disabled="true"])')]
+      .some(b => b.offsetParent !== null && /ajouter au panier/i.test((b.innerText || '')+' '+(b.getAttribute('aria-label') || '')));
+    const inStock = !/rupture|indisponible|épuisé|outofstock|soldout|précommande/i.test(availability)
+      && (/\binstock\b|en stock/i.test(availability) || cart);
+    const seller = field('[itemprop="seller"], [class*="seller-name"]');
+    out.push({href, text, price, offerPrice: primary.length === 1 && !/à partir de|dès\s/i.test(buyBox?.innerText || '')
+      ? (primary[0].innerText || '').trim() : '',
+      condition: newOffer ? 'new' : '', availability: inStock ? 'in_stock' : '', seller});
   });
   return out;
 }
@@ -207,6 +226,7 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
                     stage='catalog_navigation', reason='http_error',
                     url=url, http_status=status, adapter=self,
                 )
+                return 0
         except Exception as e:
             await capture_catalog_failure(
                 page, platform=self.platform_name, country=self.country,
@@ -248,12 +268,19 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
             canonical = href.split("#", 1)[0]
             text = (item.get("text") or "").strip()
             price = (item.get("price") or "").strip()
+            value = self._strict_card_price(item.get("offerPrice", ""))
+            if value is not None and item.get("condition") and item.get("availability") and text:
+                self.offer_cards.setdefault(canonical, []).append({
+                    "title": text, "price": value, "page_url": page.url, "seller": item.get("seller", ""),
+                    "condition": item["condition"], "availability": item["availability"],
+                })
             if canonical not in by_url:
                 n_added += 1
             by_url.setdefault(canonical, []).append((text, price))
         return n_added
 
     async def fetch_catalog(self, page) -> Sequence[CatalogItem]:
+        self.offer_cards = {}
         by_url: dict[str, list[tuple[str, str]]] = {}
         for brand in BRAND_FACETS:
             print(f"[catalog/Boulanger] === brand={brand} ===")
@@ -268,6 +295,15 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
         return self._build_items(by_url)
 
     # ---------- 候选文本 → CatalogItem ----------
+    @staticmethod
+    def _strict_card_price(text):
+        # 卡片仅接受一笔明确的欧元总价；保留原周目录的宽松候选价格口径。
+        compact = re.sub(r"\s+", "", str(text or "")).upper().replace("EUR", "€")
+        match = re.fullmatch(r"(\d+)(?:[,.](\d{2}))?€", compact) or re.fullmatch(r"(\d+)€(\d{2})?", compact)
+        if not match:
+            return None
+        return float(match[1] + "." + (match[2] or "00"))
+
     @staticmethod
     def _pick_product_name(entries: list[tuple[str, str]]) -> str | None:
         best, best_score = None, -1
@@ -333,6 +369,7 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
                 url=url,
                 size_hint_inch=_extract_size_inch(name),
                 price_hint_eur=self._pick_price_eur(entries),
+                extra={"offer_cards": self.offer_cards[url]} if url in getattr(self, "offer_cards", {}) else {},
             ))
         n_priced = sum(1 for it in items if it.price_hint_eur is not None)
         print(f"[catalog/Boulanger] {len(by_url)} URL · {len(items)} 商品 "

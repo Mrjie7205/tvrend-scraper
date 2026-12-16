@@ -8,6 +8,10 @@ on:
       - "codex/currys-recovery-*"
   workflow_dispatch:
     inputs:
+      probe_boulanger:
+        description: "核验 Boulanger 的两个新品主报价与分类跳转，仅读取网页"
+        type: boolean
+        default: false
       probe_amazon:
         description: "同时执行 Amazon 四国最小入口诊断（不采集完整目录、不发布价格）"
         type: boolean
@@ -189,3 +193,21 @@ jobs:
           path: scripts/failure_artifacts/
           if-no-files-found: error
           retention-days: 14
+
+  boulanger_offers:
+    name: Contrôle des offres Boulanger
+    if: inputs.probe_boulanger || startsWith(github.ref_name, 'codex/channel-hardening-boulanger-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m playwright install chromium --with-deps
+      - name: 核验真实商品的主报价和失效链接，只读取署名渠道页面
+        run: python scripts/probe_boulanger_offers.py
