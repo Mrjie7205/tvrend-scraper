@@ -413,6 +413,7 @@ class CurrysAdapter(BaseAdapter):
         from catalog_scrape.adapters.currys import CurrysCatalogAdapter
 
         self.batch_candidate_prices = {}
+        self.batch_evidence = {}
         catalog_adapter = CurrysCatalogAdapter()
         self.catalog_report = {}
         try:
@@ -428,7 +429,11 @@ class CurrysAdapter(BaseAdapter):
                 continue
             key = self.batch_price_key(item.url)
             if key:
+                if key in price_map and self.batch_evidence[key]["Final URL"] != item.url:
+                    raise ValueError("同一 Currys 目录商品号出现多个不同链接")
                 price_map[key] = (float(local), "GBP")
+                self.batch_evidence[key] = {"Final URL":item.url,"Page Title":getattr(item,"raw_text",""),
+                                            "Observation Source":"batch_catalog"}
 
         self.batch_candidate_prices = dict(price_map)
         requested_keys = {self.batch_price_key(s["url"]) for s in skus}

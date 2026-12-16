@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from .base import BaseAdapter
 from ..core import clean_price, get_price_from_schema
+from ..retail_identity import SourceStopped, listing_id
 
 RE_SKU = re.compile(r"/(\d{5,9})(?:[/?#]|$)")
 TRPC_DYNAMIC_URL = "https://www.elkjop.no/api/trpc/product.getDynamicProductData"
@@ -39,8 +40,10 @@ class ElkjopAdapter(BaseAdapter):
 
     @staticmethod
     def _sku_from_url(url: str) -> str | None:
-        m = RE_SKU.search(url or "")
-        return m.group(1) if m else None
+        return listing_id("Elkjop",url) or None
+
+    def batch_price_key(self, url: str) -> str:
+        return self._sku_from_url(url) or ""
 
     async def extract_price_direct(self, url: str, request_context=None) -> tuple[float, str] | None:
         """优先从 Elkjøp tRPC 动态商品接口取当前含税 NOK 价。
@@ -66,6 +69,8 @@ class ElkjopAdapter(BaseAdapter):
             timeout=30000,
         )
         if not response.ok:
+            if response.status in (401,403,429):
+                raise SourceStopped("rate_limited" if response.status==429 else "access_blocked", channel_wide=True)
             print(f"  [Elkjop/api] {sku} HTTP {response.status}")
             return None
 
@@ -90,7 +95,7 @@ class ElkjopAdapter(BaseAdapter):
             return None
         if sellability.get("isDisabled") or sellability.get("isDiscontinued"):
             print(f"  [Elkjop/api] {sku} 已禁售/停产，跳过")
-            return None
+            raise SourceStopped("source_unavailable")
 
         print(f"  [Elkjop/api] {sku} → NOK {value}")
         return value, "NOK"
