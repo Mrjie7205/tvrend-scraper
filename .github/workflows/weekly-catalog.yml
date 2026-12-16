@@ -65,6 +65,7 @@ jobs:
       - name: 单渠道实抓和验收
         env:
           HEADLESS_MODE: "true"
+          REQUIRE_FULL_WEEKLY_CATALOG: "1"
           CHANNELS: ${{ matrix.market }}
           AMAZON_MAX_PAGES: ${{ inputs.amazon_max_pages || '7' }}
         run: |
