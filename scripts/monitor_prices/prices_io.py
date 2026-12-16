@@ -129,7 +129,11 @@ def comparison_name(name, platform, ref="", seller=""):
         return name
     if not ref or not seller:
         return ""
-    return f"{name}|{ref}|{str(seller).casefold().strip()}"
+    merchant = str(seller).casefold().strip()
+    # 同一商户在商品卡使用标识，在商品页使用展示名。
+    if merchant == "electro_network":
+        merchant = "electro network"
+    return f"{name}|{ref}|{merchant}"
 
 
 def load_latest_historical_prices() -> dict[str, float]:

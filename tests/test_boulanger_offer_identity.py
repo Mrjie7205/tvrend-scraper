@@ -196,3 +196,10 @@ def test_blocked_catalog_does_not_fan_out_to_detail_pages():
     catalog = BoulangerCatalogAdapter()
     catalog._record_http_status(429)
     assert catalog.blocked_status == 429
+
+
+def test_known_seller_has_one_price_history_across_card_and_detail():
+    key = ("65Q7F", "Boulanger", "9000947061")
+    detail = prices_io.comparison_name(*key, "Electro Network")
+    assert prices_io.comparison_name(*key, "electro_network") == detail
+    assert prices_io.comparison_name(*key, "Icoza") != detail
