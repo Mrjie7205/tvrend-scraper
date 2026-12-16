@@ -2301,6 +2301,9 @@ class AmazonCatalogAdapter(BaseCatalogAdapter):
 
     async def fetch_catalog(self, page) -> Sequence[CatalogItem]:
         market = self.market
+        if limit_file := os.environ.get('AMAZON_SOURCE_LIMIT_FILE'):
+            from amazon_source_limits import observe
+            observe(page.context, market.base_url, limit_file)
         self.search_count_at_detail_stop = None
         self._price_change_paths = []
         self._price_baseline = self._load_price_baseline(datetime.now(UTC))

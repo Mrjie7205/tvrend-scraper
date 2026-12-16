@@ -257,7 +257,7 @@ class AmazonArtifactGateTest(unittest.TestCase):
         self.assertIn("fail-fast: false", text)
         self.assertIn("path: _amazon_download", text)
         self.assertIn("merge-multiple: false", text)
-        self.assertLess(text.index("git commit -m"), text.index("amazon_artifact_gate.py gate"))
+        self.assertLess(text.index("amazon_recovery.py publish"), text.index("Require requested Amazon countries"))
 
 
 if __name__ == "__main__":
