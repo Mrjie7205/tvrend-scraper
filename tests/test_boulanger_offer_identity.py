@@ -177,3 +177,22 @@ def test_real_card_requires_consistent_cart_evidence():
                 assert not tab.evaluate(_JS_EXTRACT)[0]["offerPrice"]
         finally:
             browser.close()
+
+
+def test_blocked_catalog_does_not_fan_out_to_detail_pages():
+    from catalog_scrape.adapters.boulanger import BoulangerCatalogAdapter
+    from monitor_prices.run_daily import _catalog_blocks_pdp
+    from unittest.mock import patch
+
+    adapter = BoulangerAdapter()
+    tab = SimpleNamespace(goto=AsyncMock(return_value=SimpleNamespace(status=400)))
+    context = SimpleNamespace(new_page=AsyncMock(return_value=tab), close=AsyncMock())
+    with patch("monitor_prices.adapters.boulanger.new_scraper_context", AsyncMock(return_value=context)), \
+         patch("catalog_scrape.adapters.boulanger.capture_catalog_failure", AsyncMock()):
+        with pytest.raises(RuntimeError, match="HTTP 400"):
+            asyncio.run(adapter.prepare_batch_prices(None, [SKU]))
+    assert tab.goto.await_count == 3
+    assert _catalog_blocks_pdp(adapter, {"platform": "Boulanger"})
+    catalog = BoulangerCatalogAdapter()
+    catalog._record_http_status(429)
+    assert catalog.blocked_status == 429

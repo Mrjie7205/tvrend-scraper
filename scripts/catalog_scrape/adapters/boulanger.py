@@ -199,6 +199,12 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
     country = "FR"
     locale_override = ("fr-FR", "Europe/Paris")
 
+    def _record_http_status(self, status):
+        # 多个类目入口连续返回错误时，不再退回数百次商品页请求。
+        self.bad_requests = getattr(self, "bad_requests", 0) + 1 if status == 400 else 0
+        if status in (401, 403, 429) or self.bad_requests >= 3:
+            self.blocked_status = status
+
     async def _scroll_to_load(self, page) -> int:
         """滚到底直到 /ref/ 链接数稳定。返回最终链接数。"""
         prev = -1
@@ -222,6 +228,7 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
         try:
             response = await page.goto(url, wait_until="domcontentloaded", timeout=60000)
             status = response.status if response else None
+            self._record_http_status(status)
             if isinstance(status, int) and status >= 400:
                 await capture_catalog_failure(
                     page, platform=self.platform_name, country=self.country,
@@ -285,12 +292,16 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
 
     async def fetch_catalog(self, page) -> Sequence[CatalogItem]:
         self.offer_cards = {}
+        self.bad_requests = 0
+        self.blocked_status = None
         by_url: dict[str, list[tuple[str, str]]] = {}
         for brand in BRAND_FACETS:
             print(f"[catalog/Boulanger] === brand={brand} ===")
             for pg in range(1, MAX_PAGES + 1):
                 url = _facet_url(brand, pg)
                 n_added = await self._scrape_page(page, url, by_url)
+                if self.blocked_status:
+                    raise RuntimeError(f"Boulanger 类目访问中止 HTTP {self.blocked_status}，拒绝残缺目录")
                 print(f"    numPage={pg}: 新增 {n_added} URL(累计 {len(by_url)})")
                 if n_added == 0 and pg > 1:
                     break  # 这一页没新增 → 该品牌翻完了

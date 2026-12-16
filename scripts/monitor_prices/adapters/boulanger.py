@@ -30,13 +30,17 @@ class BoulangerAdapter(BaseAdapter):
         from catalog_scrape.adapters.boulanger import BoulangerCatalogAdapter
 
         self.batch_evidence = {}
+        self.catalog_report = {}
         self.batch_candidate_prices = {}  # 每轮重置，只交接本轮可比候选，不能借前次快照。
 
         ctx = await new_scraper_context(browser, country='FR', locale_override=self.locale_override)
         page = await ctx.new_page()
+        catalog = BoulangerCatalogAdapter()
         try:
-            items = await BoulangerCatalogAdapter().fetch_catalog(page)
+            items = await catalog.fetch_catalog(page)
         finally:
+            if getattr(catalog, "blocked_status", None):
+                self.catalog_report = {"blocked": True, "http_status": catalog.blocked_status}
             await close_playwright_resource(ctx, "Boulanger batch context")
 
         requested = {product_ref(sku["url"]): sku for sku in skus}

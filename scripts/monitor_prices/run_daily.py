@@ -837,7 +837,8 @@ async def run() -> int:
             except Exception as exc:
                 if platform.lower() == "currys" and getattr(adapter, "catalog_report", {}).get("rate_limited"):
                     hist.currys_pdp_guard.catalog_rate_limited()
-                print(f"[monitor/{adapter.platform_name}] 批量价格准备失败，回退 PDP: {str(exc)[:120]}")
+                action = "停止逐商品访问" if _catalog_blocks_pdp(adapter, group[0]) else "回退 PDP"
+                print(f"[monitor/{adapter.platform_name}] 批量价格准备失败，{action}: {str(exc)[:120]}")
                 for country in sorted({s["country"] for s in group}):
                     record_failure(platform=adapter.platform_name, country=country, stage="prepare_batch",
                                    reason="batch_preparation_failed", error=exc, browser_available=True)
