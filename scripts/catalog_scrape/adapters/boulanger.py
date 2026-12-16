@@ -168,24 +168,26 @@ _JS_EXTRACT = r"""
     if (priceEl) price = (priceEl.innerText || '').trim().replace(/\n/g, ' ');
     // 用于每日采价的字段必须来自同一主卡，不能使用备选推荐、月供或多卖家起售价。
     const buyBox = card.querySelector('.product-list__product-price-main, .price__main');
-    const primary = [...new Set(mainCandidates.filter(el => isCurrent(el) && el.offsetParent !== null))];
-    const field = selector => {
-      const el = card.querySelector(selector);
-      return (el?.getAttribute('content') || el?.getAttribute('href') || el?.innerText || '').trim();
-    };
-    const label = (field('[itemprop="itemCondition"]') + ' ' +
-      field('[class*="condition"], [class*="product-state"]') + ' ' + (buyBox?.innerText || ''));
-    const newOffer = /\b(?:NewCondition|neuf|neuve)\b/i.test(label) &&
-      !/occasion|reconditionn|seconde vie|exposition/i.test(label + ' ' + text);
-    const availability = field('[itemprop="availability"], [class*="availability"], [class*="stock"]');
-    const cart = [...card.querySelectorAll('button:not(:disabled):not([aria-disabled="true"])')]
-      .some(b => b.offsetParent !== null && /ajouter au panier/i.test((b.innerText || '')+' '+(b.getAttribute('aria-label') || '')));
-    const inStock = !/rupture|indisponible|épuisé|outofstock|soldout|précommande/i.test(availability)
-      && (/\binstock\b|en stock/i.test(availability) || cart);
-    const seller = field('[itemprop="seller"], [class*="seller-name"]');
-    out.push({href, text, price, offerPrice: primary.length === 1 && !/à partir de|dès\s/i.test(buyBox?.innerText || '')
-      ? (primary[0].innerText || '').trim() : '',
-      condition: newOffer ? 'new' : '', availability: inStock ? 'in_stock' : '', seller});
+    const own = el => el.closest('article.product-list__product') === card &&
+      !el.closest('aside, [class*="recommend"], [class*="compare"], [class*="accessor"]');
+    const primary = mainCandidates.filter(el => own(el) && isCurrent(el) && el.offsetParent !== null);
+    const buttons = [...card.querySelectorAll('button.product-list__product-add-to-cart')]
+      .filter(el => own(el) && el.getClientRects().length && !el.matches(':disabled, [aria-disabled="true"]'));
+    const button = buttons.length === 1 ? buttons[0] : null;
+    const attr = name => (button?.getAttribute('data-' + name) || '').trim();
+    const details = key => attr('analytics_product_' + key);
+    const id = new URL(href).pathname.split('/').pop();
+    // 线上主卡的卖家、货号、成色和可售状态标在购买按钮上。按钮和卡片两处金额须一致。
+    const same = attr('product-id') === id && details('sap') === id &&
+      attr('offer-id') && attr('offer-id') === attr('analytics_offer_id');
+    const fresh = details('condition') === 'neuf' && details('grade') === 'neuf' &&
+      attr('is-reconditioned') === 'false' && details('is_bundle') === 'false';
+    const available = details('availability') === 'true' &&
+      /ajouter au panier/i.test(button?.getAttribute('aria-label') || button?.innerText || '');
+    const qualified = same && fresh && available && primary.length === 1 &&
+      !/à partir de|dès\s/i.test(buyBox?.innerText || '');
+    out.push({href, text, price, offerPrice: qualified ? primary[0].innerText.trim() : '',
+      buttonPrice: attr('product-price'), seller: details('seller')});
   });
   return out;
 }
@@ -269,10 +271,12 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
             text = (item.get("text") or "").strip()
             price = (item.get("price") or "").strip()
             value = self._strict_card_price(item.get("offerPrice", ""))
-            if value is not None and item.get("condition") and item.get("availability") and text:
+            button_price = item.get("buttonPrice", "")
+            if (value is not None and text and item.get("seller")
+                    and re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", button_price) and float(button_price) == value):
                 self.offer_cards.setdefault(canonical, []).append({
-                    "title": text, "price": value, "page_url": page.url, "seller": item.get("seller", ""),
-                    "condition": item["condition"], "availability": item["availability"],
+                    "title": text, "price": value, "page_url": page.url, "seller": item["seller"],
+                    "condition": "new", "availability": "in_stock",
                 })
             if canonical not in by_url:
                 n_added += 1

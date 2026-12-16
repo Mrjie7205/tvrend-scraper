@@ -6,12 +6,17 @@ from playwright.async_api import Error as PlaywrightError, async_playwright
 
 from monitor_prices.adapters.boulanger import BoulangerAdapter
 from monitor_prices.boulanger_identity import is_tv_facet, product_ref
+from monitor_prices.core import launch_scraper_browser, new_scraper_context
 
 
 SAMPLES = (
     ("TCL", "65C8L", "TV TCL 65C89L", "1238872", True),
-    ("LG", "48C5", "TV OLED LG 48C5", "1220720", True),
+    ("Samsung", "65Q7F", "TV QLED SAMSUNG TQ65Q7F5", "1221676", True),
+    ("LG", "48C5", "TV OLED LG 48C5", "1220720", False),
     ("LG", "50QNED85A", "TV LG 50QNED85A", "1220650", False),
+    ("Samsung", "115MR95F", "TV Samsung 115MR95F", "1228825", False),
+    ("Hisense", "116UXQ", "TV Hisense 116UXQ", "1229418", False),
+    ("TCL", "43P6K", "TV TCL 43P6K", "1228145", False),
 )
 
 
@@ -37,8 +42,9 @@ async def run():
     issues = []
     adapter = BoulangerAdapter()
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        context = await browser.new_context(locale="fr-FR", timezone_id="Europe/Paris")
+        # 探测与正常日抓共用启动及区域配置，避免两套浏览器产生不同结果。
+        browser = await launch_scraper_browser(playwright)
+        context = await new_scraper_context(browser, country="FR", locale_override=adapter.locale_override)
         for brand, model, retail_title, ref, expected_offer in SAMPLES:
             url = "https://www.boulanger.com/ref/" + ref
             sku = {"brand": brand, "product_name": model, "reference_title": retail_title, "url": url}

@@ -115,7 +115,8 @@ def test_visible_main_purchase_action_not_recommendations(ref, brand, model, tit
     # 行文和报价结构取自零售页：有卖家声明、旧价、会员返利和二手替代，缺货页只剩推荐商品按钮。
     from playwright.sync_api import sync_playwright
     from monitor_prices.adapters.boulanger import _PRIMARY_PRODUCT
-    html = f"""<main><h1>{title}</h1><p>Produit neuf vendu {joiner} expédié par <a>{seller}</a></p>
+    html = f"""<div role="dialog"><h1>Chez Boulanger, votre expérience, c'est notre priorité.</h1></div>
+    <main><h1 class="product-label__title">{title}</h1><p>Produit neuf vendu {joiner} expédié par <a>{seller}</a></p>
     <p>Ancien Prix 1 499,00€</p><p>Remise fidélité 170€</p><p>1 autre offre Dès 1 345,93€</p>
     {'<p>Prix actuel ' + amount + '</p>' if ref == '1238872' else ''}
     {'<button>Ajouter au panier•' + amount + '</button>' if stock else '<p>Indisponible</p>'}
@@ -139,3 +140,40 @@ def test_visible_main_purchase_action_not_recommendations(ref, brand, model, tit
         assert (offer["Price"], offer["Seller"]) == (1399 if ref == "1238872" else 829, seller)
     else:
         assert offer is None and reason == "unavailable_offer"
+
+
+def test_real_card_requires_consistent_cart_evidence():
+    from playwright.sync_api import sync_playwright
+    from catalog_scrape.adapters.boulanger import _JS_EXTRACT
+
+    html = """<article class="product-list__product">
+      <a href="/ref/1238872">TV Mini LED TCL 65C89L</a>
+      <div class="product-list__product-price-main"><span class="price__amount">1 399,00€</span></div>
+      <button class="product-list__product-add-to-cart" data-offer-id="offer-1"
+        data-product-id="1238872" data-product-price="1399.00" data-is-reconditioned="false"
+        data-analytics_product_sap="1238872" data-analytics_offer_id="offer-1"
+        data-analytics_product_condition="neuf" data-analytics_product_grade="neuf"
+        data-analytics_product_is_bundle="false" data-analytics_product_seller="boulanger"
+        data-analytics_product_availability="true">Ajouter au panier</button></article>"""
+    with sync_playwright() as pw:
+        if not Path(pw.chromium.executable_path).exists():
+            pytest.skip("当前测试环境未安装 Chromium")
+        browser = pw.chromium.launch()
+        try:
+            tab = browser.new_page()
+            tab.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=html))
+            tab.goto(FACET)
+            card, = tab.evaluate(_JS_EXTRACT)
+            assert (card["offerPrice"], card["seller"], card["buttonPrice"]) == ("1 399,00€", "boulanger", "1399.00")
+            for before, after in (
+                ('data-product-id="1238872"', 'data-product-id="1238888"'),
+                ('data-analytics_offer_id="offer-1"', 'data-analytics_offer_id="offer-2"'),
+                ('grade="neuf"', 'grade="occasion"'),
+                ('availability="true"', 'availability="false"'),
+                ('is_bundle="false"', 'is_bundle="true"'),
+                ('<button ', '<button disabled '),
+            ):
+                tab.set_content(html.replace(before, after))
+                assert not tab.evaluate(_JS_EXTRACT)[0]["offerPrice"]
+        finally:
+            browser.close()

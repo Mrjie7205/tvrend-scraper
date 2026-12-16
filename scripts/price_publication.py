@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from monitor_prices.prices_io import DEFAULT_KEEP_DAYS, LEGACY_PRICES_COLUMNS, PRICES_COLUMNS
-from monitor_prices.boulanger_identity import is_tv_facet, offer_issue, product_ref
+from monitor_prices.boulanger_identity import is_tv_facet, matches_product, offer_issue, product_ref
 
 
 CHANNEL_SCOPE = {
@@ -134,8 +134,10 @@ def _validate_observations(rows: Sequence[Mapping[str, object]], identity: RunId
             location_ok = ((source == "product_page" and product_ref(final_url) == ref)
                            or (source == "batch_catalog" and is_tv_facet(final_url)))
             title = str(row["Page Title"])
+            # 同一商品的法国渠道码可有本地后缀，仍须核对品牌、尺寸及代际。
+            product = {"brand": row["Brand"], "model": row["Product Name"], "reference_title": title}
             if (not ref or not str(row["Seller"]).strip() or product_ref(row["Source URL"]) != ref or not location_ok
-                    or not title or title == "Batch category snapshot"
+                    or not matches_product(product, title)
                     or offer_issue(title, row["Condition"], row["Availability"])):
                 raise PublicationError(f"第 {index} 行 Boulanger 新品在售主报价证据不完整")
         observed_date = _date(str(row.get("Date", "")))

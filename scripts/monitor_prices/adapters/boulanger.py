@@ -181,11 +181,14 @@ _PRIMARY_PRODUCT = r"""
         seller: typeof o.seller === 'string' ? o.seller : resolve(o.seller)?.name || '',
       })),
   }));
-  const heading = document.querySelector('main h1, h1');
-  const main = heading?.closest('main, [role="main"]') || document.body;
+  // 同意弹窗也有 h1，逗号组合选择器会按 DOM 顺序取到弹窗标题。
+  const main = document.querySelector('main, [role="main"]') || document.body;
   const excluded = 'aside, article.product-list__product, [class*="recommend"], [class*="similar"], ' +
-    '[class*="compare"], [class*="accessor"], [class*="cross-sell"]';
+    '[class*="compare"], [class*="accessor"], [class*="cross-sell"], dialog, [role="dialog"], nav';
   const visible = e => e.getClientRects().length > 0;
+  const headings = [...main.querySelectorAll('h1')].filter(e => visible(e) && !e.closest(excluded));
+  const heading = headings.find(e => e.matches('.product-label__title')) ||
+    (headings.length === 1 ? headings[0] : null);
   const follows = (a,b) => Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
   const boundary = [...main.querySelectorAll('h2,h3,h4')].find(el => follows(heading, el) &&
     /comparer avec des produits similaires|vous aimerez aussi|produits recommandés/i.test(el.innerText));

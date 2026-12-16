@@ -196,6 +196,8 @@ jobs:
 
   boulanger_offers:
     name: Contrôle des offres Boulanger
+    env:
+      SCRAPER_BROWSER_PROFILE: current
     if: inputs.probe_boulanger || startsWith(github.ref_name, 'codex/channel-hardening-boulanger-')
     runs-on: ubuntu-latest
     timeout-minutes: 8

@@ -42,6 +42,14 @@ def observation(name="65G5", *, channel="Currys", price="1899.0", days=0, at="11
     return row
 
 
+@pytest.mark.parametrize("title", ["Télévision - Téléviseur | Boulanger", "TV OLED LG 55G5", "TV TCL 65C8L"])
+def test_recheck_product_identity_before_publication(tmp_path, title):
+    row = observation(channel="Boulanger")
+    row["Page Title"] = title
+    with pytest.raises(publication.PublicationError, match="Boulanger"):
+        publication.write_run_artifact([row], tmp_path, replace(IDENTITY, channel="Boulanger"), now=NOW)
+
+
 def write_csv(path: Path, rows) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
@@ -233,7 +241,7 @@ def test_real_push_race_rebuilds_union_and_repeat_is_idempotent(tmp_path, monkey
     # 唯一替换的是网络目标白名单，竞争本身使用真实 Git fetch / commit / push。
     monkeypatch.setattr(publication, "_validate_origin", lambda *args: None)
     identity_a = replace(IDENTITY, channel="Boulanger", run_id="654321")
-    artifact_a = artifact(tmp_path / "artifact-a", [observation("A", channel="Boulanger")], identity=identity_a)
+    artifact_a = artifact(tmp_path / "artifact-a", [observation("65G5", channel="Boulanger")], identity=identity_a)
     artifact_b = artifact(tmp_path / "artifact-b", [observation("B")])
     local_head_before = git(repo_b, "rev-parse", "HEAD")
     original_git = publication._git
@@ -251,7 +259,7 @@ def test_real_push_race_rebuilds_union_and_repeat_is_idempotent(tmp_path, monkey
     assert result["attempt"] == 2
     assert result["after_rows"] == 3
     remote_csv = git(remote, "show", "main:raw/prices.csv")
-    assert ",A,FR,Boulanger," in remote_csv and ",B,GB,Currys," in remote_csv and ",BASE," in remote_csv
+    assert ",65G5,FR,Boulanger," in remote_csv and ",B,GB,Currys," in remote_csv and ",BASE," in remote_csv
     assert git(repo_b, "rev-parse", "HEAD") == local_head_before
     assert git(repo_b, "status", "--porcelain") == ""
     assert git(remote, "show", "main:unrelated.txt") == "保留其他提交文件"
