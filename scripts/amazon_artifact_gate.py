@@ -111,7 +111,7 @@ def inspect_csv(path: Path, country: str, started_at: str, finished_at: str, *, 
                 match = re.search(r"/(?:dp|gp/product)/([A-Z0-9]{10})(?:/|$)", link.path, re.I)
                 host = "amazon." + ("co.uk" if country == "gb" else country)
                 if (link.scheme != "https" or (link.hostname or "").removeprefix("www.") != host or
-                        link.username or link.password or not re.fullmatch(r"[A-Z0-9]{10}", asin) or
+                        link.username or link.password or not isinstance(asin, str) or not re.fullmatch(r"[A-Z0-9]{10}", asin) or
                         not match or match[1].upper() != asin or asin in identities):
                     raise ValueError("wrong_or_duplicate_listing_identity")
                 identities.add(asin)
@@ -131,6 +131,9 @@ def stage(context_path: Path, catalog_dir: Path, out_dir: Path, outcome: str) ->
     # 运行前哈希只在本地判定新旧，不能把历史目录清单加入公共交接物。
     result = {key: value for key, value in context.items() if key != "existingCatalogs"}
     result.update({"finishedAt": now(), "scrapeOutcome": outcome, "status": "failed"})
+    started = os.environ.get("AMAZON_SOURCE_START_FILE")
+    if started and Path(started).is_file():
+        result["sourceStartedAt"] = parse_time(Path(started).read_text(encoding="utf-8")).isoformat()
     limit = os.environ.get("AMAZON_SOURCE_LIMIT_FILE")
     if limit and Path(limit).is_file():
         data = json.loads(Path(limit).read_bytes())
@@ -176,6 +179,8 @@ def collect(
     catalog_dir.mkdir(parents=True, exist_ok=True)
     for country in countries:
         folder = artifacts_dir / f"amazon-result-{country}"
+        if day and (artifacts_dir / f"amazon-result-{country}-{run_id}-{attempt}").is_dir():
+            folder = artifacts_dir / f"amazon-result-{country}-{run_id}-{attempt}"
         try:
             manifest_path = folder / "manifest.json"
             if folder.is_symlink() or manifest_path.is_symlink():
@@ -191,6 +196,8 @@ def collect(
                             lim["status"] not in (401,403,429,503) or parse_time(lim["notBefore"])<parse_time(lim["observedAt"])):
                         raise ValueError("invalid_source_limit")
                     failure["sourceLimit"]=lim
+                if manifest.get("sourceStartedAt"):
+                    failure["sourceStartedAt"]=parse_time(manifest["sourceStartedAt"]).isoformat()
                 result["markets"][country]=failure
                 continue
             if not isinstance(manifest, dict):
@@ -213,6 +220,8 @@ def collect(
             # 只有来自本轮独立 artifact 且完成全部验证的目录能覆盖工作树。
             shutil.copyfile(source, catalog_dir / filename)
             result["markets"][country] = {"status": "validated", **info}
+            if day and manifest.get("sourceStartedAt"):
+                result["markets"][country]["sourceStartedAt"]=parse_time(manifest["sourceStartedAt"]).isoformat()
             result["publishFiles"].append(filename)
         except (ValueError, OSError, UnicodeError, csv.Error, KeyError, TypeError) as exc:
             reason = str(exc)

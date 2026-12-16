@@ -114,6 +114,7 @@ jobs:
         env:
           AMAZON_PLAN: ${{ needs.plan.outputs.plan }}
           AMAZON_SLOT: ${{ github.event.schedule }}
+          AMAZON_SOURCE_START_FILE: ${{ runner.temp }}/amazon-source-start.txt
           AMAZON_SOURCE_LIMIT_FILE: ${{ runner.temp }}/amazon-source-limit.json
           HEADLESS_MODE: "true"
           AMAZON_MAX_PAGES: ${{ inputs.amazon_max_pages || '15' }}
@@ -139,7 +140,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: amazon-diagnostics-${{ matrix.country }}
+          name: amazon-diagnostics-${{ matrix.country }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: scripts/catalog_artifacts/amazon_${{ matrix.country }}/
           if-no-files-found: warn
           retention-days: 14
@@ -156,6 +157,7 @@ jobs:
       - name: Stage current result（失败只交接状态，不上传 checkout 的旧目录）
         if: always()
         env:
+          AMAZON_SOURCE_START_FILE: ${{ runner.temp }}/amazon-source-start.txt
           AMAZON_SOURCE_LIMIT_FILE: ${{ runner.temp }}/amazon-source-limit.json
         run: >-
           python scripts/amazon_artifact_gate.py stage
@@ -180,7 +182,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: amazon-result-${{ matrix.country }}
+          name: amazon-result-${{ matrix.country }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: _amazon_out/${{ matrix.country }}/
           if-no-files-found: error
 
@@ -200,7 +202,7 @@ jobs:
         uses: actions/download-artifact@v4
         if: needs.plan.outputs.has_work == 'true'
         with:
-          pattern: amazon-result-*
+          pattern: amazon-result-*-${{ github.run_id }}-${{ github.run_attempt }}
           path: _amazon_download
           merge-multiple: false
       - name: 验证本次国家、实际观测日期和新目录
@@ -221,7 +223,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish validated Amazon countries
+    name: Commit Amazon catalogs
     needs: [plan, scrape, validate]
     if: always() && !cancelled() && github.repository == 'Mrjie7205/tvrend-scraper' && github.ref == 'refs/heads/main' && needs.validate.result == 'success' && needs.plan.outputs.has_work == 'true'
     runs-on: ubuntu-latest
@@ -237,7 +239,7 @@ jobs:
       - name: 只下载本轮国别正式验收候选
         uses: actions/download-artifact@v4
         with:
-          pattern: amazon-result-*
+          pattern: amazon-result-*-${{ github.run_id }}-${{ github.run_attempt }}
           path: _amazon_download
           merge-multiple: false
       - name: 最新 main 上逐国复核并追加，不覆盖已有日目录

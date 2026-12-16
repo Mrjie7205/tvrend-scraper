@@ -22,7 +22,11 @@ def retry_until(status, retry_after, observed):
             else parsedate_to_datetime(value).astimezone(UTC)
         )
     except (ValueError, TypeError, OverflowError):
-        requested = datetime.max.replace(tzinfo=UTC) if value.isascii() and value.isdigit() else floor
+        requested = (
+            datetime.max.replace(tzinfo=UTC)
+            if value.isascii() and value.isdigit()
+            else observed + timedelta(days=1)
+        )
     return max(floor, requested)
 
 

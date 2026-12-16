@@ -253,10 +253,12 @@ class AmazonDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         downloads = [step for step in steps if 'uses: actions/download-artifact@' in step]
         self.assertEqual(2, len(downloads))
         for download in downloads:
-            pattern = re.search(r'^\s+pattern:\s*(\S+)\s*$', download, re.MULTILINE).group(1)
+            pattern = re.search(r'^\s+pattern:\s*(.+?)\s*$', download, re.MULTILINE).group(1)
+            pattern = pattern.replace('${{ github.run_id }}', '1234').replace('${{ github.run_attempt }}', '2')
             for country in ('de', 'gb', 'it', 'es'):
-                self.assertTrue(fnmatch.fnmatch(f'amazon-result-{country}', pattern))
-                self.assertFalse(fnmatch.fnmatch(f'amazon-diagnostics-{country}', pattern))
+                self.assertTrue(fnmatch.fnmatch(f'amazon-result-{country}-1234-2', pattern))
+                self.assertFalse(fnmatch.fnmatch(f'amazon-diagnostics-{country}-1234-2', pattern))
+                self.assertFalse(fnmatch.fnmatch(f'amazon-result-{country}-1234-1', pattern))
             self.assertIn('path: _amazon_download', download)
             self.assertIn('merge-multiple: false', download)
         self.assertIn('amazon_recovery.py validate', workflow)

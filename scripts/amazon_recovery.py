@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import subprocess
 import tempfile
 from time import sleep
 import zipfile
+from urllib.parse import urlencode
 
 import amazon_artifact_gate as gate
 
@@ -32,7 +34,7 @@ def gh(path, *, binary=False):
 
 
 def selected(value):
-    if not value or value == "auto":
+    if not value or value.strip().lower() == "auto":
         return list(gate.COUNTRIES)
     parts = [v.strip().lower() for v in value.split(",")]
     if len(parts) != len(set(parts)) or not set(parts) <= set(gate.COUNTRIES):
@@ -53,12 +55,10 @@ def file_info(root, country, day):
 def recent_activity(day, branch, current_run, current_attempt):
     """失败/取消也按实际进入抓取步骤计次；过午夜创建与上一 attempt 均计入。"""
     since = (day - timedelta(days=1)).isoformat()
-    names = dict((f"Scrape amazon_{c}", c) for c in gate.COUNTRIES)
-    tried = {c: [] for c in gate.COUNTRIES}
+    names = {f"Scrape amazon_{c}": c for c in gate.COUNTRIES}
+    tried = {c: {} for c in gate.COUNTRIES}
     proofs = []
     for ref in dict.fromkeys(["main", branch]):
-        from urllib.parse import urlencode
-
         query = urlencode({"branch": ref, "created": f"{since}..{day.isoformat()}", "per_page": 100})
         response = gh(f"actions/workflows/{WORKFLOW}/runs?" + query)
         if response["total_count"] > len(response["workflow_runs"]):
@@ -90,7 +90,7 @@ def recent_activity(day, branch, current_run, current_attempt):
                             continue
                         start = gate.parse_time(step["started_at"])
                         if day - timedelta(days=1) <= start.date() <= day:
-                            tried[c].append(start)
+                            tried[c][rid, str(number)] = start
                 # 兼容启用本规则之前的 main 日抓，没有国别回执时从其正式验收附件认领。
                 if ref == "main" and run["status"] == "completed":
                     proofs.append((rid, number, run["head_sha"]))
@@ -125,7 +125,7 @@ def legacy_proofs(runs, day, wanted):
     return valid
 
 
-def saved_evidence(root, day):
+def saved_evidence(root, day, activity=None):
     proven = {}
     holds = {}
     for path in sorted((root / LEDGER).glob("*/*.json")):
@@ -133,6 +133,11 @@ def saved_evidence(root, day):
         for c, m in record["markets"].items():
             if c not in gate.COUNTRIES:
                 raise ValueError("国别回执无效")
+            if activity is not None and m.get("sourceStartedAt"):
+                start = gate.parse_time(m["sourceStartedAt"])
+                if day - timedelta(days=1) <= start.date() <= day:
+                    key = (record["runId"], record["runAttempt"])
+                    activity[c][key] = max(activity[c].get(key, start), start)
             if record["observationDay"] == day.isoformat() and m.get("status") == "validated":
                 proven[c] = m
             if m.get("sourceLimit"):
@@ -153,7 +158,7 @@ def plan(root, day, now, wanted, tried, proven, holds):
         if existing:
             try:
                 info = file_info(root, c, day)
-            except (ValueError, OSError, UnicodeError):
+            except (ValueError, OSError, UnicodeError, csv.Error):
                 info = None
             if info and all(proven.get(c, {}).get(k) == v for k, v in info.items()):
                 states[c] = {"status": "already_published", **info}
@@ -194,17 +199,18 @@ def create_plan(root):
     if day != now.date():
         raise ValueError("该票已跨 UTC 日，请使用今日票")
     tried, runs = recent_activity(day, os.environ["GITHUB_REF_NAME"], rid, attempt)
-    proven, holds = saved_evidence(root, day)
+    proven, holds = saved_evidence(root, day, tried)
     prior = {}
     for c in gate.COUNTRIES:
         if c not in proven and (root / "catalog" / f"amazon_{c}_{day:%Y%m%d}.csv").exists():
             try:
                 prior[c] = file_info(root, c, day)["sha256"]
-            except (ValueError, OSError, UnicodeError):
+            except (ValueError, OSError, UnicodeError, csv.Error):
                 pass
     if prior:
         proven.update(legacy_proofs(runs, day, prior))
-    p = plan(root, day, now, wanted, tried, proven, holds)
+    p = plan(root, day, now, wanted, {c: times.values() for c, times in tried.items()}, proven, holds)
+    p.update(runId=rid, runAttempt=attempt)
     sha = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
     matrix = [{"market": "amazon_" + c, "country": c} for c in p["selected"]]
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
@@ -254,6 +260,12 @@ def validate(artifacts, staged, report_dir, original, scrape_result):
     return report
 
 
+def require_origin(url):
+    allowed = {f"https://github.com/{REPO}", f"https://github.com/{REPO}.git"}
+    if url.strip().lower() not in {v.lower() for v in allowed}:
+        raise ValueError("正式发布仅接受本公库的 origin")
+
+
 def publish(root, artifacts, original, scrape_result):
     """单国目录只追加。主线推进后，重取最新目录与保留期，绝不覆盖或强推。"""
     if os.environ.get("GITHUB_REPOSITORY") != REPO or os.environ.get("GITHUB_REF") != "refs/heads/main":
@@ -262,6 +274,7 @@ def publish(root, artifacts, original, scrape_result):
     def git(*args, check=True):
         return subprocess.run(["git", "-C", root, *args], check=check, capture_output=True, text=True)
 
+    require_origin(git("remote", "get-url", "origin").stdout)
     if git("status", "--porcelain", "--untracked-files=no").stdout:
         raise ValueError("待发布仓库不干净")
     rid = os.environ["GITHUB_RUN_ID"]
@@ -315,7 +328,7 @@ def publish(root, artifacts, original, scrape_result):
                     report["publishFiles"].remove(m["file"])
                     try:
                         current = file_info(root, c, day)
-                    except (OSError, ValueError, UnicodeError):
+                    except (OSError, ValueError, UnicodeError, csv.Error):
                         current = None
                     if current and all(current_proofs.get(c, {}).get(k) == v for k, v in current.items()):
                         m.update(status="already_published", **current, candidateSha256=candidate_sha)
@@ -343,7 +356,7 @@ def publish(root, artifacts, original, scrape_result):
                     continue
                 try:
                     intact = file_info(root, c, day)["sha256"] == previous_state["sha256"]
-                except (OSError, ValueError, UnicodeError):
+                except (OSError, ValueError, UnicodeError, csv.Error):
                     intact = False
                 if not intact:
                     latest_plan["markets"][c] = {
@@ -355,7 +368,14 @@ def publish(root, artifacts, original, scrape_result):
                 return report
             gate.write_json(root / record, report)
             changed.append(str(record))
-            git("add", "--", *changed)
+            git("-c", "core.autocrlf=false", "add", "--", *changed)
+            for f in changed:
+                name = Path(f).as_posix()
+                if (
+                    git("hash-object", "--no-filters", name).stdout.strip()
+                    != git("rev-parse", ":" + name).stdout.strip()
+                ):
+                    raise ValueError("暂存的发布文件字节与候选不同")
             git(
                 "-c",
                 "user.name=tvrend-scraper bot",
@@ -365,7 +385,17 @@ def publish(root, artifacts, original, scrape_result):
                 "-m",
                 f"chore: daily amazon catalog {rid} [skip ci]",
             )
+            commit = git("rev-parse", "HEAD").stdout.strip()
             if git("push", "origin", "HEAD:refs/heads/main", check=False).returncode == 0:
+                git("fetch", "--no-tags", "origin", "refs/heads/main")
+                git("merge-base", "--is-ancestor", commit, "FETCH_HEAD")
+                for f in changed:
+                    name = Path(f).as_posix()
+                    if (
+                        git("rev-parse", commit + ":" + name).stdout
+                        != git("rev-parse", "FETCH_HEAD:" + name).stdout
+                    ):
+                        raise ValueError("推送后交接文件已改变")
                 return report
             if retry < 5:
                 sleep(retry * 3)
@@ -374,7 +404,7 @@ def publish(root, artifacts, original, scrape_result):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=["plan", "validate", "publish", "gate", "check-day"])
+    ap.add_argument("action", choices=["plan", "validate", "publish", "check-day"])
     ap.add_argument("--root", type=Path, default=Path("."))
     ap.add_argument("--artifacts", type=Path, default=Path("_amazon_download"))
     ap.add_argument("--report", type=Path, default=Path("_amazon_validation"))
@@ -384,13 +414,15 @@ def main():
         return
     p = json.loads(os.environ["AMAZON_PLAN"])
     if a.action == "check-day":
-        if p["observationDay"] != datetime.now(UTC).date().isoformat():
+        if (p.get("runId"), p.get("runAttempt")) != (
+            os.environ["GITHUB_RUN_ID"],
+            os.environ["GITHUB_RUN_ATTEMPT"],
+        ):
+            raise ValueError("计划不属于当前尝试，请等待允许时间后新派任务或重跑全部任务")
+        stamp = datetime.now(UTC)
+        if p["observationDay"] != stamp.date().isoformat():
             raise ValueError("采集站点前已跨 UTC 日，拒绝回填")
-        return
-    if a.action == "gate":
-        report = json.loads((a.report / "report.json").read_bytes())
-        if not report["complete"]:
-            raise SystemExit(1)
+        Path(os.environ["AMAZON_SOURCE_START_FILE"]).write_text(stamp.isoformat(), encoding="utf-8")
         return
     if a.action == "publish":
         report = publish(a.root, a.artifacts, p, os.environ["SCRAPE_RESULT"])
@@ -400,6 +432,11 @@ def main():
             report = validate(a.artifacts, Path(temp), a.report, p, os.environ["SCRAPE_RESULT"])
     print(json.dumps(report, ensure_ascii=False))
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+        print(
+            f"实际 UTC 观察日 {report['observationDay']}，本轮要求 {', '.join(report['requested'])}。"
+            f"本次范围通过：{report['complete']}，四国当日齐全：{report['dayComplete']}。\n",
+            file=summary,
+        )
         print("| 国家 | 本轮状态 | 有价 / 目录行 | 本轮结论 |\n|---|---|---:|---|", file=summary)
         for c, m in report["markets"].items():
             print(

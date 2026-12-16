@@ -216,7 +216,8 @@ def git(cwd, *args):
     return subprocess.check_output(["git", "-C", cwd, *args], text=True, stderr=subprocess.DEVNULL).strip()
 
 
-def test_local_bare_publication_preserves_prior_countries_replay_and_revert(tmp_path, ids):
+def test_local_bare_publication_preserves_prior_countries_replay_and_revert(tmp_path, ids, monkeypatch):
+    monkeypatch.setattr(recovery, "require_origin", lambda url: None)  # 隔离裸仓替代生产origin
     remote = tmp_path / "remote.git"
     remote.mkdir()
     git(remote, "init", "--bare", "--initial-branch=main")
@@ -281,6 +282,7 @@ def test_archive_with_wrong_country_url_cannot_count_as_existing_success(tmp_pat
 
 
 def test_publish_race_keeps_independently_verified_winner_and_other_country(tmp_path, ids, monkeypatch):
+    monkeypatch.setattr(recovery, "require_origin", lambda url: None)  # 隔离裸仓替代生产origin
     remote = tmp_path / "remote.git"
     remote.mkdir()
     git(remote, "init", "--bare", "--initial-branch=main")
@@ -332,3 +334,50 @@ def test_publish_race_keeps_independently_verified_winner_and_other_country(tmp_
     assert result["publishFiles"] == ["amazon_es_20261216.csv"]
     assert (src / "catalog" / incumbent.name).read_bytes() == incumbent.read_bytes()
     assert git(remote, "rev-parse", "main^") == git(other, "rev-parse", "HEAD")
+
+
+def test_reviewed_candidate_attempt_and_persisted_limit_survive_midnight(tmp_path):
+    before = NOW.replace(hour=0, minute=15) - timedelta(hours=1)
+    hold = (NOW + timedelta(days=2)).isoformat()
+    receipt = {
+        "runId": "444",
+        "runAttempt": "1",
+        "observationDay": before.date().isoformat(),
+        "markets": {
+            "it": {
+                "status": "failed",
+                "sourceStartedAt": before.isoformat(),
+                "sourceLimit": {"notBefore": hold},
+            }
+        },
+    }
+    gate.write_json(tmp_path / recovery.LEDGER / before.date().isoformat() / "444-1.json", receipt)
+    activity = {c: {} for c in gate.COUNTRIES}
+    evidence, holds = recovery.saved_evidence(tmp_path, DAY, activity)
+    assert activity["it"] == {("444", "1"): before}
+    assert holds["it"] == gate.parse_time(hold) and not evidence
+    result = plan(tmp_path, ["it"], {"it": list(activity["it"].values())}, holds)
+    assert result["markets"]["it"]["status"] == "held" and result["markets"]["it"]["attempts"] == 0
+
+
+def test_only_named_public_remote_is_writable():
+    recovery.require_origin("https://github.com/Mrjie7205/tvrend-scraper.git")
+    for url in [
+        "https://example.invalid/Mrjie7205/tvrend-scraper",
+        "https://github.com/other/tvrend-scraper.git",
+        "file:///tmp/other",
+    ]:
+        with pytest.raises(ValueError, match="origin"):
+            recovery.require_origin(url)
+
+
+def test_partial_job_rerun_never_uses_a_previous_capture_plan(ids, monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "argv", ["recover", "check-day"])
+    monkeypatch.setenv(
+        "AMAZON_PLAN", json.dumps({"runId": "987", "runAttempt": "0", "observationDay": DAY.isoformat()})
+    )
+    start = tmp_path / "start"
+    monkeypatch.setenv("AMAZON_SOURCE_START_FILE", str(start))
+    with pytest.raises(ValueError, match="计划不属于"):
+        recovery.main()
+    assert not start.exists()
