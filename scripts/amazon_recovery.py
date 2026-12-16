@@ -89,23 +89,35 @@ def recent_activity(day, branch, current_run, current_attempt):
                         ):
                             continue
                         start = gate.parse_time(step["started_at"])
+                        if any(s["name"] == "核对票据、当前尝试及 UTC 日期" for s in job["steps"]):
+                            # 两步之间恰好跨午夜时，来源步骤会再次检票并在联网前退出。
+                            if start.date() != gate.parse_time(run["created_at"]).date():
+                                continue
                         if day - timedelta(days=1) <= start.date() <= day:
                             tried[c][rid, str(number)] = start
                 # 兼容启用本规则之前的 main 日抓，没有国别回执时从其正式验收附件认领。
                 if ref == "main" and run["status"] == "completed":
-                    proofs.append((rid, number, run["head_sha"]))
+                    # 新版已联网但 Git 提交未完成时，仍从独立验收附件恢复服务商冷却。
+                    new_workflow = any(j["name"] == "Validate Amazon country results" for j in jobs["jobs"])
+                    markets = [c for c in gate.COUNTRIES if (rid, str(number)) in tried[c]]
+                    proofs.append((rid, number, run["head_sha"], markets if new_workflow else []))
     return tried, proofs
 
 
-def legacy_proofs(runs, day, wanted):
-    valid = {}
-    for rid, attempt, sha in runs:
-        if not wanted.keys() - valid.keys():
-            break
+def prior_evidence(root, runs, day, wanted, holds):
+    valid, uncertain = {}, set()
+    for rid, attempt, sha, markets in runs:
+        recorded = list((root / LEDGER).glob(f"*/{rid}-{attempt}.json"))
+        recover_limits = markets and not recorded
+        if not (wanted.keys() - valid.keys()) and not recover_limits:
+            continue
         name = f"amazon-validation-{rid}-{attempt}"
         assets = gh(f"actions/runs/{rid}/artifacts?name={name}&per_page=100")["artifacts"]
         found = [a for a in assets if a["name"] == name and not a.get("expired")]
         if not found:
+            if recover_limits:
+                # 确已接触来源，却没有可验证的状态。仅保留涉及国家，等待运维核实。
+                uncertain.update(markets)
             continue
         if len(found) != 1:
             raise ValueError("验收附件归属不唯一")
@@ -114,6 +126,15 @@ def legacy_proofs(runs, day, wanted):
             report = json.loads(z.read("report.json"))
         if (str(report["runId"]), str(report["runAttempt"]), report["headSha"]) != (rid, str(attempt), sha):
             raise ValueError("验收附件运行身份不符")
+        if recover_limits:
+            for c in markets:
+                m = report["markets"][c]
+                if m.get("sourceLimit"):
+                    limit = gate.validated_limit(m["sourceLimit"])
+                    until = gate.parse_time(limit["notBefore"])
+                    holds[c] = max(holds.get(c, until), until)
+                elif m.get("reasonCode") in ("missing_or_invalid_artifact", "invalid_source_limit"):
+                    uncertain.add(c)
         for c in wanted.keys() - valid.keys():
             m = report["markets"].get(c, {})
             if (
@@ -122,7 +143,7 @@ def legacy_proofs(runs, day, wanted):
                 and m.get("sha256") == wanted[c]
             ):
                 valid[c] = m
-    return valid
+    return valid, uncertain
 
 
 def saved_evidence(root, day, activity=None):
@@ -146,7 +167,7 @@ def saved_evidence(root, day, activity=None):
     return proven, holds
 
 
-def plan(root, day, now, wanted, tried, proven, holds):
+def plan(root, day, now, wanted, tried, proven, holds, uncertain=()):
     if now.date() != day:
         raise ValueError("任务已跨 UTC 日，拒绝启动或补写旧日采集")
     states = {}
@@ -167,6 +188,9 @@ def plan(root, day, now, wanted, tried, proven, holds):
             continue
         if c not in wanted:
             states[c] = {"status": "not_requested"}
+            continue
+        if c in uncertain:
+            states[c] = {"status": "held", "reasonCode": "unverified_previous_source_result"}
             continue
         calls = tried.get(c, [])
         attempts = sum(t.date() == day for t in calls)
@@ -207,9 +231,11 @@ def create_plan(root):
                 prior[c] = file_info(root, c, day)["sha256"]
             except (ValueError, OSError, UnicodeError, csv.Error):
                 pass
-    if prior:
-        proven.update(legacy_proofs(runs, day, prior))
-    p = plan(root, day, now, wanted, {c: times.values() for c, times in tried.items()}, proven, holds)
+    archived, uncertain = prior_evidence(root, runs, day, prior, holds)
+    proven.update(archived)
+    p = plan(
+        root, day, now, wanted, {c: times.values() for c, times in tried.items()}, proven, holds, uncertain
+    )
     p.update(runId=rid, runAttempt=attempt)
     sha = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
     matrix = [{"market": "amazon_" + c, "country": c} for c in p["selected"]]
@@ -422,7 +448,8 @@ def main():
         stamp = datetime.now(UTC)
         if p["observationDay"] != stamp.date().isoformat():
             raise ValueError("采集站点前已跨 UTC 日，拒绝回填")
-        Path(os.environ["AMAZON_SOURCE_START_FILE"]).write_text(stamp.isoformat(), encoding="utf-8")
+        if started := os.environ.get("AMAZON_SOURCE_START_FILE"):
+            Path(started).write_text(stamp.isoformat(), encoding="utf-8")
         return
     if a.action == "publish":
         report = publish(a.root, a.artifacts, p, os.environ["SCRAPE_RESULT"])

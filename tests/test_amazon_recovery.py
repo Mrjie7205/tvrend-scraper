@@ -422,3 +422,78 @@ def test_only_top_level_market_navigation_and_explicit_delivery_post_can_suspend
         is None
     )
     assert source_scope(event("document", "/s?k=tv", host="www.amazon.es"), "amazon.it") is None
+
+
+def test_late_preflight_and_cancelled_preparation_do_not_count_as_a_new_source_attempt(monkeypatch):
+    def api(path):
+        if "workflows/" in path:
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {
+                        "id": 987,
+                        "run_attempt": 1,
+                        "event": "schedule",
+                        "head_branch": "main",
+                        "head_repository": {"full_name": recovery.REPO},
+                        "head_sha": "sample",
+                        "status": "completed",
+                        "created_at": "2026-12-15T23:59:59Z",
+                    }
+                ],
+            }
+        jobs = []
+        for c, stamp, outcome in (
+            ("de", "2026-12-15T23:59:59Z", "success"),
+            ("it", "2026-12-16T00:00:00Z", "failure"),
+            ("es", "2026-12-16T00:00:00Z", "skipped"),
+        ):
+            jobs.append(
+                {
+                    "name": f"Scrape amazon_{c}",
+                    "steps": [
+                        {"name": "核对票据、当前尝试及 UTC 日期"},
+                        {"name": "Scrape Amazon catalog", "started_at": stamp, "conclusion": outcome},
+                    ],
+                }
+            )
+        return {"jobs": jobs, "total_count": len(jobs)}
+
+    monkeypatch.setattr(recovery, "gh", api)
+    tried, _ = recovery.recent_activity(DAY, "main", "988", "1")
+    assert set(tried["de"]) == {("987", "1")} and not tried["it"] and not tried["es"]
+
+
+def test_independent_main_receipt_recovers_retry_after_if_git_publication_failed(tmp_path, monkeypatch):
+    import io
+    import zipfile
+
+    stats = {
+        "runId": "987",
+        "runAttempt": "1",
+        "headSha": "sample",
+        "markets": {
+            "it": {
+                "status": "failed",
+                "sourceLimit": {"status": 429, "observedAt": START, "notBefore": "2026-12-19T10:00:00Z"},
+            },
+            "es": {"status": "failed", "reasonCode": "missing_or_invalid_artifact"},
+        },
+    }
+    body = io.BytesIO()
+    with zipfile.ZipFile(body, "w") as archive:
+        archive.writestr("report.json", json.dumps(stats))
+
+    def api(path, *, binary=False):
+        return body.getvalue() if binary else {"artifacts": [{"name": "amazon-validation-987-1", "id": 12}]}
+
+    monkeypatch.setattr(recovery, "gh", api)
+    holds = {}
+    runs = [("987", 1, "sample", ["it", "es"])]
+    ok, uncertain = recovery.prior_evidence(tmp_path, runs, DAY, {}, holds)
+    assert not ok and uncertain == {"es"}
+    p = recovery.plan(tmp_path, DAY, NOW, ["de", "it", "es"], {}, {}, holds, uncertain)
+    assert p["selected"] == ["de"] and p["markets"]["it"]["notBefore"] == "2026-12-19T10:00:00+00:00"
+    assert p["markets"]["es"]["reasonCode"] == "unverified_previous_source_result"
+    monkeypatch.setattr(recovery, "gh", lambda path: {"artifacts": []})
+    assert recovery.prior_evidence(tmp_path, runs, DAY, {}, {}) == ({}, {"it", "es"})

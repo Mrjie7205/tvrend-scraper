@@ -108,6 +108,11 @@ jobs:
           CURRYS_CATALOG_DIAGNOSTICS_DIR: ${{ runner.temp }}/scraper-tests-${{ matrix.country }}/catalogs
         run: python -m pytest tests -q
 
+      - name: 核对票据、当前尝试及 UTC 日期
+        env:
+          AMAZON_PLAN: ${{ needs.plan.outputs.plan }}
+        run: python scripts/amazon_recovery.py check-day
+
       - name: Scrape Amazon catalog（set address + canary + fail-closed)
         id: scrape
         working-directory: scripts
