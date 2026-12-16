@@ -7,10 +7,12 @@ import csv
 import hashlib
 import json
 import os
+import re
 import shutil
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from urllib.parse import urlsplit
 
 COUNTRIES = ("de", "gb", "it", "es")
 MIN_ROWS = 100
@@ -74,7 +76,7 @@ def prepare(path: Path, country: str, run_id: str, attempt: str, head_sha: str, 
     return context
 
 
-def inspect_csv(path: Path, country: str, started_at: str, finished_at: str) -> dict:
+def inspect_csv(path: Path, country: str, started_at: str, finished_at: str, *, check_identity=False) -> dict:
     """校验实际内容和抓取时间；不能仅因当天文件名存在便判定本轮成功。"""
     if path.is_symlink() or not path.is_file():
         raise ValueError("missing_or_linked_csv")
@@ -90,6 +92,7 @@ def inspect_csv(path: Path, country: str, started_at: str, finished_at: str) -> 
             raise ValueError("missing_columns")
         rows = 0
         priced_rows = 0
+        identities = set()
         for row in reader:
             row_country = row.get("country")
             if row.get("platform") != "Amazon" or not isinstance(row_country, str) or row_country.lower() != country:
@@ -102,6 +105,16 @@ def inspect_csv(path: Path, country: str, started_at: str, finished_at: str) -> 
                 raise ValueError("wrong_file_date")
             if not row.get("url") or not row.get("raw_text"):
                 raise ValueError("invalid_product_row")
+            if check_identity:
+                asin = row.get("asin", "")
+                link = urlsplit(row["url"])
+                match = re.search(r"/(?:dp|gp/product)/([A-Z0-9]{10})(?:/|$)", link.path, re.I)
+                host = "amazon." + ("co.uk" if country == "gb" else country)
+                if (link.scheme != "https" or (link.hostname or "").removeprefix("www.") != host or
+                        link.username or link.password or not re.fullmatch(r"[A-Z0-9]{10}", asin) or
+                        not match or match[1].upper() != asin or asin in identities):
+                    raise ValueError("wrong_or_duplicate_listing_identity")
+                identities.add(asin)
             priced_rows += int(is_priced_row(row, currency))
             rows += 1
     if rows < MIN_ROWS:
@@ -118,6 +131,16 @@ def stage(context_path: Path, catalog_dir: Path, out_dir: Path, outcome: str) ->
     # 运行前哈希只在本地判定新旧，不能把历史目录清单加入公共交接物。
     result = {key: value for key, value in context.items() if key != "existingCatalogs"}
     result.update({"finishedAt": now(), "scrapeOutcome": outcome, "status": "failed"})
+    limit = os.environ.get("AMAZON_SOURCE_LIMIT_FILE")
+    if limit and Path(limit).is_file():
+        data = json.loads(Path(limit).read_bytes())
+        if (set(data) != {"status","observedAt","notBefore"} or data["status"] not in (401,403,429,503)
+                or parse_time(data["notBefore"]) < parse_time(data["observedAt"])):
+            raise ValueError("invalid_source_limit")
+        result["sourceLimit"] = data
+        result["reasonCode"] = "provider_stop"
+        write_json(out_dir / "manifest.json", result)
+        return result
     if outcome != "success":
         # 前置测试失败时明确交接未启动状态，不能把 checkout 的旧目录当作本轮结果。
         result["reasonCode"] = "scrape_not_started" if outcome == "skipped" else "scrape_not_successful"
@@ -146,18 +169,30 @@ def stage(context_path: Path, catalog_dir: Path, out_dir: Path, outcome: str) ->
 
 def collect(
     artifacts_dir: Path, catalog_dir: Path, report_dir: Path,
-    run_id: str, attempt: str, head_sha: str, scrape_result: str,
+    run_id: str, attempt: str, head_sha: str, scrape_result: str, *, countries=COUNTRIES, day=None,
 ) -> dict:
     result = {"runId": run_id, "runAttempt": attempt, "headSha": head_sha,
               "scrapeResult": scrape_result, "markets": {}, "publishFiles": []}
     catalog_dir.mkdir(parents=True, exist_ok=True)
-    for country in COUNTRIES:
+    for country in countries:
         folder = artifacts_dir / f"amazon-result-{country}"
         try:
             manifest_path = folder / "manifest.json"
             if folder.is_symlink() or manifest_path.is_symlink():
                 raise ValueError("linked_artifact")
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if (day and isinstance(manifest,dict) and manifest.get("status")=="failed" and
+                    (manifest.get("country"),manifest.get("runId"),manifest.get("runAttempt"),manifest.get("headSha"))==
+                    (country,run_id,attempt,head_sha)):
+                failure={"status":"failed","reasonCode":manifest.get("reasonCode","scrape_not_successful")}
+                if "sourceLimit" in manifest:
+                    lim=manifest["sourceLimit"]
+                    if (not isinstance(lim,dict) or set(lim)!={"status","observedAt","notBefore"} or
+                            lim["status"] not in (401,403,429,503) or parse_time(lim["notBefore"])<parse_time(lim["observedAt"])):
+                        raise ValueError("invalid_source_limit")
+                    failure["sourceLimit"]=lim
+                result["markets"][country]=failure
+                continue
             if not isinstance(manifest, dict):
                 raise ValueError("invalid_manifest_type")
             expected = {"schemaVersion": 1, "country": country, "runId": run_id,
@@ -169,22 +204,29 @@ def collect(
             if not isinstance(filename, str) or Path(filename).name != filename or "\\" in filename:
                 raise ValueError("invalid_filename")
             source = folder / filename
-            info = inspect_csv(source, country, manifest["startedAt"], manifest["finishedAt"])
+            info = inspect_csv(source, country, manifest["startedAt"], manifest["finishedAt"], check_identity=bool(day))
+            if day and (filename != f"amazon_{country}_{day.replace('-','')}.csv" or info["pricedRowCount"] < 1):
+                result["markets"][country] = {"status":"failed","reasonCode":"wrong_observation_day_or_no_price"}
+                continue
             if any(manifest.get(key) != value for key, value in info.items()):
                 raise ValueError("artifact_content_mismatch")
             # 只有来自本轮独立 artifact 且完成全部验证的目录能覆盖工作树。
             shutil.copyfile(source, catalog_dir / filename)
             result["markets"][country] = {"status": "validated", **info}
             result["publishFiles"].append(filename)
-        except (ValueError, OSError, UnicodeError, csv.Error, KeyError, TypeError):
-            result["markets"][country] = {"status": "failed", "reasonCode": "missing_or_invalid_artifact"}
-    result["complete"] = len(result["publishFiles"]) == len(COUNTRIES) and scrape_result == "success"
+        except (ValueError, OSError, UnicodeError, csv.Error, KeyError, TypeError) as exc:
+            reason = str(exc)
+            safe = {"artifact_content_mismatch","artifact_identity_or_status_mismatch","wrong_or_duplicate_listing_identity",
+                    "too_few_rows","invalid_price","wrong_currency","incomplete_price_or_currency",
+                    "stale_or_future_scrape","wrong_file_date","invalid_source_limit","wrong_market"}
+            result["markets"][country] = {"status": "failed", "reasonCode": reason if day and reason in safe else "missing_or_invalid_artifact"}
+    result["complete"] = len(result["publishFiles"]) == len(countries) and scrape_result == "success"
     report_dir.mkdir(parents=True, exist_ok=True)
     write_json(report_dir / "report.json", result)
     (report_dir / "publish-files.txt").write_text(
         "".join(name + "\n" for name in result["publishFiles"]), encoding="utf-8")
     (report_dir / "publish-countries.txt").write_text(
-        "".join(country + "\n" for country in COUNTRIES if result["markets"][country]["status"] == "validated"),
+        "".join(country + "\n" for country in countries if result["markets"][country]["status"] == "validated"),
         encoding="utf-8")
     return result
 

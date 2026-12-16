@@ -251,17 +251,16 @@ class AmazonDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('name: amazon-diagnostics-', workflow)
         steps = re.split(r'\n(?=      - name:)', workflow)
         downloads = [step for step in steps if 'uses: actions/download-artifact@' in step]
-        self.assertEqual(1, len(downloads))
-        download = downloads[0]
-        pattern = re.search(r'^\s+pattern:\s*(\S+)\s*$', download, re.MULTILINE).group(1)
-        for country in ('de', 'gb', 'it', 'es'):
-            self.assertTrue(fnmatch.fnmatch(f'amazon-result-{country}', pattern))
-            self.assertFalse(fnmatch.fnmatch(f'amazon-diagnostics-{country}', pattern))
-        self.assertIn('path: _amazon_download', download)
-        self.assertIn('merge-multiple: false', download)
-        # 正式目录必须先通过受限 manifest 与 CSV 内容门禁，不能直接下载到 catalog。
-        self.assertIn('amazon_artifact_gate.py collect', workflow)
-        self.assertIn('--artifacts _amazon_download --catalog catalog', workflow)
+        self.assertEqual(2, len(downloads))
+        for download in downloads:
+            pattern = re.search(r'^\s+pattern:\s*(\S+)\s*$', download, re.MULTILINE).group(1)
+            for country in ('de', 'gb', 'it', 'es'):
+                self.assertTrue(fnmatch.fnmatch(f'amazon-result-{country}', pattern))
+                self.assertFalse(fnmatch.fnmatch(f'amazon-diagnostics-{country}', pattern))
+            self.assertIn('path: _amazon_download', download)
+            self.assertIn('merge-multiple: false', download)
+        self.assertIn('amazon_recovery.py validate', workflow)
+        self.assertIn('amazon_recovery.py publish', workflow)
 
 
 if __name__ == '__main__':

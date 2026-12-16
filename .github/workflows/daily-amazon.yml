@@ -5,9 +5,15 @@ name: Daily Amazon Catalog
 # 各市场分 job 跑并保存成功结果；任一国家失败必须使整轮失败，不能借用同日旧目录。
 on:
   schedule:
-    - cron: "0 4 * * *"   # 每天 04:00 UTC(GitHub 实际迟到 2-6h → 约 06-10 UTC,赶在私库 enrich 12 UTC 前)
+    - cron: "0 4 * * *"
+    - cron: "17 11 * * *"
+    - cron: "43 18 * * *"
   workflow_dispatch:
     inputs:
+      countries:
+        description: "只核对指定国家（de,gb,it,es 的子集）；默认核对所有国家，只补缺失项"
+        type: string
+        default: auto
       amazon_max_pages:
         description: "Amazon 每品牌翻页数(默认 15)"
         required: false
@@ -19,28 +25,62 @@ concurrency:
   queue: max
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
+  plan:
+    if: github.repository == 'Mrjie7205/tvrend-scraper' && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_work: ${{ steps.plan.outputs.has_work }}
+      main_sha: ${{ steps.plan.outputs.main_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: _amazon_main
+          persist-credentials: false
+          sparse-checkout: catalog
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AMAZON_COUNTRIES: ${{ inputs.countries }}
+        run: python3 scripts/amazon_recovery.py plan --root _amazon_main
+
   scrape:
+    needs: plan
+    if: needs.plan.outputs.has_work == 'true'
     name: Scrape ${{ matrix.market }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - market: amazon_de
-            country: de
-          - market: amazon_gb
-            country: gb
-          - market: amazon_it
-            country: it
-          - market: amazon_es
-            country: es
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     permissions:
       contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 采用计划核定的正式目录作完整性基线
+        env:
+          MAIN_SHA: ${{ needs.plan.outputs.main_sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$MAIN_SHA"
+          git restore --source=FETCH_HEAD --worktree -- catalog
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -72,6 +112,9 @@ jobs:
         id: scrape
         working-directory: scripts
         env:
+          AMAZON_PLAN: ${{ needs.plan.outputs.plan }}
+          AMAZON_SLOT: ${{ github.event.schedule }}
+          AMAZON_SOURCE_LIMIT_FILE: ${{ runner.temp }}/amazon-source-limit.json
           HEADLESS_MODE: "true"
           AMAZON_MAX_PAGES: ${{ inputs.amazon_max_pages || '15' }}
           AMAZON_TARGET_YEARS: "2025,2026"
@@ -84,7 +127,13 @@ jobs:
           AMAZON_MAX_PREVIOUS_RECOVERY_ITEMS: "40"
           AMAZON_MIN_CATALOG_ROWS: "100"
           AMAZON_MIN_PREVIOUS_RATIO: "0.70"
-        run: python -m catalog_scrape.run_weekly --only ${{ matrix.market }}
+        run: |
+          python amazon_recovery.py check-day
+          if [[ "$AMAZON_SLOT" != "0 4 * * *" ]]; then
+            # 所有补抓固定原生浏览器和一次配送校准，不随站点响应切换身份。
+            export SCRAPER_BROWSER_PROFILE=native AMAZON_SESSION_PREP_ATTEMPTS=1
+          fi
+          python -m catalog_scrape.run_weekly --only "${{ matrix.market }}"
 
       - name: Upload Amazon diagnostic candidates（无论成功或失败，均与正式目录隔离）
         if: always()
@@ -106,6 +155,8 @@ jobs:
 
       - name: Stage current result（失败只交接状态，不上传 checkout 的旧目录）
         if: always()
+        env:
+          AMAZON_SOURCE_LIMIT_FILE: ${{ runner.temp }}/amazon-source-limit.json
         run: >-
           python scripts/amazon_artifact_gate.py stage
           --context _amazon_run.json --catalog catalog
@@ -133,88 +184,92 @@ jobs:
           path: _amazon_out/${{ matrix.country }}/
           if-no-files-found: error
 
-  commit:
-    name: Commit Amazon catalogs
+  validate:
+    name: Validate Amazon country results
+    needs: [plan, scrape]
+    if: always() && !cancelled() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
-    needs: scrape
-    # 单个市场失败时，仍提交其他已成功市场的 artifact，避免一个站点阻断四国更新。
-    # 失败状态也交接；独立 staging 防止 checkout 中已有同日文件被算作本轮产物。
-    if: ${{ always() && !cancelled() }}
-    permissions:
-      contents: write
+    outputs:
+      complete: ${{ steps.check.outputs.complete }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          # 汇总 job 可能比抓取 job 晚几十分钟；按分支最新 HEAD 检出，
-          # 避免并发人工修复后仍拿 workflow 启动时的旧基线做完整性判断。
-          ref: ${{ github.ref_name }}
-          fetch-depth: 0
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Download current result artifacts
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: 只下载本轮国别正式验收候选
         uses: actions/download-artifact@v4
+        if: needs.plan.outputs.has_work == 'true'
         with:
           pattern: amazon-result-*
           path: _amazon_download
           merge-multiple: false
-
-      - name: Validate current artifacts and import successful markets
-        id: collect
-        run: >-
-          python scripts/amazon_artifact_gate.py collect
-          --artifacts _amazon_download --catalog catalog --report _amazon_validation
-          --scrape-result "${{ needs.scrape.result }}"
-
-      - name: Commit catalog（清理旧份 + rebase 重试，防并发）
-        # 分支全量验收只保存本轮产物，正式目录统一在 main 发布。
-        if: github.ref == 'refs/heads/main'
+      - name: 验证本次国家、实际观测日期和新目录
+        id: check
+        env:
+          AMAZON_PLAN: ${{ needs.plan.outputs.plan }}
+          SCRAPE_RESULT: ${{ needs.scrape.result }}
         run: |
-          set -e
-          git config user.name "tvrend-scraper bot"
-          git config user.email "actions@github.com"
-          # 仅整理本轮成功国家；失败国家旧数据保持原样，但不计作成功。
-          while IFS= read -r c; do
-            ls catalog/amazon_${c}_*.csv 2>/dev/null | sort | head -n -14 | while read -r f; do
-              git rm -f "$f" >/dev/null 2>&1 || rm -f "$f"
-            done
-          done < _amazon_validation/publish-countries.txt
-          while IFS= read -r f; do
-            git add -- "catalog/$f"
-          done < _amazon_validation/publish-files.txt
-          if git diff --cached --quiet; then
-            echo "本轮无通过验收的数据变化，跳过提交；最终状态由独立门禁判定。"
-          else
-            git commit -m "chore: daily amazon catalog ${{ github.run_id }} [skip ci]"
-            BR="$GITHUB_REF_NAME"
-            pushed=false
-            for i in 1 2 3 4 5; do
-              if git pull --rebase origin "$BR" && git push origin "HEAD:$BR"; then
-                pushed=true
-                break
-              fi
-              git rebase --abort 2>/dev/null || true
-              sleep $((i * 3))
-            done
-            if [ "$pushed" != "true" ]; then
-              echo "::error::推送失败。"
-              exit 1
-            fi
-          fi
-
-      - name: Upload current market validation report
+          python3 scripts/amazon_recovery.py validate
+          echo "complete=$(jq -r .complete _amazon_validation/report.json)" >> "$GITHUB_OUTPUT"
+      - name: 保存独立验收与当日对照
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: amazon-validation-${{ github.run_id }}-${{ github.run_attempt }}
           path: _amazon_validation/
           retention-days: 14
+          if-no-files-found: error
+
+  publish:
+    name: Publish validated Amazon countries
+    needs: [plan, scrape, validate]
+    if: always() && !cancelled() && github.repository == 'Mrjie7205/tvrend-scraper' && github.ref == 'refs/heads/main' && needs.validate.result == 'success' && needs.plan.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      complete: ${{ steps.apply.outputs.complete }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: 只下载本轮国别正式验收候选
+        uses: actions/download-artifact@v4
+        with:
+          pattern: amazon-result-*
+          path: _amazon_download
+          merge-multiple: false
+      - name: 最新 main 上逐国复核并追加，不覆盖已有日目录
+        id: apply
+        env:
+          AMAZON_PLAN: ${{ needs.plan.outputs.plan }}
+          SCRAPE_RESULT: ${{ needs.scrape.result }}
+        run: |
+          python3 scripts/amazon_recovery.py publish
+          echo "complete=$(jq -r .complete _amazon_validation/report.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: amazon-published-${{ github.run_id }}-${{ github.run_attempt }}
+          path: _amazon_validation/
+          retention-days: 14
           if-no-files-found: warn
 
-      - name: Require all four current markets to succeed
-        if: ${{ always() && steps.collect.outcome == 'success' }}
-        run: python scripts/amazon_artifact_gate.py gate --report _amazon_validation/report.json
+  quality:
+    name: Require requested Amazon countries to be available
+    needs: [plan, scrape, validate, publish]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - name: 明示缺失国家或发布失败
+        env:
+          PLAN: ${{ needs.plan.result }}
+          VALIDATED: ${{ needs.validate.outputs.complete }}
+          PUBLISHED: ${{ needs.publish.outputs.complete }}
+          PUBLICATION_JOB: ${{ needs.publish.result }}
+        run: |
+          if [[ "$PLAN" != success || "$VALIDATED" != true || "$PUBLICATION_JOB" == failure || ( "$PUBLICATION_JOB" == success && "$PUBLISHED" != true ) ]]; then
+            echo "::error::请求的 Amazon 国家尚未全部通过，请查看各国判定和现有主线回执。"
+            exit 1
+          fi
