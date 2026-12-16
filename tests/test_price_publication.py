@@ -32,7 +32,22 @@ def observation(name="65G5", *, channel="Currys", price="1899.0", days=0, at="11
         (NOW.date() + timedelta(days=days)).isoformat(), at, "LG", name,
         country, channel, price, currency, "电视价格观测", "Success", "持平",
     )
-    return dict(zip(prices_io.PRICES_COLUMNS, values))
+    row = dict.fromkeys(prices_io.PRICES_COLUMNS, "")
+    row.update(zip(prices_io.LEGACY_PRICES_COLUMNS, values))
+    if channel == "Boulanger":
+        url = "https://www.boulanger.com/ref/1220582"
+        row.update({"Source URL": url, "Final URL": url, "Source Ref": "1220582",
+                    "Page Title": f"TV OLED LG {name}", "Observation Source": "product_page",
+                    "Seller": "Boulanger", "Condition": "new", "Availability": "in_stock"})
+    return row
+
+
+@pytest.mark.parametrize("title", ["Télévision - Téléviseur | Boulanger", "TV OLED LG 55G5", "TV TCL 65C8L"])
+def test_recheck_product_identity_before_publication(tmp_path, title):
+    row = observation(channel="Boulanger")
+    row["Page Title"] = title
+    with pytest.raises(publication.PublicationError, match="Boulanger"):
+        publication.write_run_artifact([row], tmp_path, replace(IDENTITY, channel="Boulanger"), now=NOW)
 
 
 def write_csv(path: Path, rows) -> None:
@@ -99,7 +114,7 @@ def test_empty_or_partial_csv_cannot_claim_success(tmp_path):
     payload = directory / publication.PAYLOAD_NAME
     payload.write_bytes(b"Date,Price\n2026-10-09,1899\n")
     change_manifest(directory, sha256=hashlib.sha256(payload.read_bytes()).hexdigest())
-    with pytest.raises(publication.PublicationError, match="11 列"):
+    with pytest.raises(publication.PublicationError, match="表头"):
         publication.validate_artifact(directory, IDENTITY, now=NOW)
 
 
@@ -226,7 +241,7 @@ def test_real_push_race_rebuilds_union_and_repeat_is_idempotent(tmp_path, monkey
     # 唯一替换的是网络目标白名单，竞争本身使用真实 Git fetch / commit / push。
     monkeypatch.setattr(publication, "_validate_origin", lambda *args: None)
     identity_a = replace(IDENTITY, channel="Boulanger", run_id="654321")
-    artifact_a = artifact(tmp_path / "artifact-a", [observation("A", channel="Boulanger")], identity=identity_a)
+    artifact_a = artifact(tmp_path / "artifact-a", [observation("65G5", channel="Boulanger")], identity=identity_a)
     artifact_b = artifact(tmp_path / "artifact-b", [observation("B")])
     local_head_before = git(repo_b, "rev-parse", "HEAD")
     original_git = publication._git
@@ -244,7 +259,7 @@ def test_real_push_race_rebuilds_union_and_repeat_is_idempotent(tmp_path, monkey
     assert result["attempt"] == 2
     assert result["after_rows"] == 3
     remote_csv = git(remote, "show", "main:raw/prices.csv")
-    assert ",A,FR,Boulanger," in remote_csv and ",B,GB,Currys," in remote_csv and ",BASE," in remote_csv
+    assert ",65G5,FR,Boulanger," in remote_csv and ",B,GB,Currys," in remote_csv and ",BASE," in remote_csv
     assert git(repo_b, "rev-parse", "HEAD") == local_head_before
     assert git(repo_b, "status", "--porcelain") == ""
     assert git(remote, "show", "main:unrelated.txt") == "保留其他提交文件"

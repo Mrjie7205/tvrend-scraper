@@ -96,7 +96,7 @@ _JS_EXTRACT = r"""
     try {
       const parsed = new URL(href, window.location.origin);
       if (parsed.hostname !== window.location.hostname) return '';
-      const match = parsed.pathname.match(/^\/ref\/(\d+)/i);
+      const match = parsed.pathname.match(/^\/ref\/(\d+)\/?$/i);
       if (!match) return '';
       return `${parsed.origin}/ref/${match[1]}${parsed.search || ''}`;
     } catch (_) {
@@ -166,7 +166,28 @@ _JS_EXTRACT = r"""
     const priceEl = mainCandidates.find(isCurrent) ||
       fallbackCandidates.find(el => isCurrent(el) && el.children.length === 0);
     if (priceEl) price = (priceEl.innerText || '').trim().replace(/\n/g, ' ');
-    out.push({href, text, price});
+    // 用于每日采价的字段必须来自同一主卡，不能使用备选推荐、月供或多卖家起售价。
+    const buyBox = card.querySelector('.product-list__product-price-main, .price__main');
+    const own = el => el.closest('article.product-list__product') === card &&
+      !el.closest('aside, [class*="recommend"], [class*="compare"], [class*="accessor"]');
+    const primary = mainCandidates.filter(el => own(el) && isCurrent(el) && el.offsetParent !== null);
+    const buttons = [...card.querySelectorAll('button.product-list__product-add-to-cart')]
+      .filter(el => own(el) && el.getClientRects().length && !el.matches(':disabled, [aria-disabled="true"]'));
+    const button = buttons.length === 1 ? buttons[0] : null;
+    const attr = name => (button?.getAttribute('data-' + name) || '').trim();
+    const details = key => attr('analytics_product_' + key);
+    const id = new URL(href).pathname.split('/').pop();
+    // 线上主卡的卖家、货号、成色和可售状态标在购买按钮上。按钮和卡片两处金额须一致。
+    const same = attr('product-id') === id && details('sap') === id &&
+      attr('offer-id') && attr('offer-id') === attr('analytics_offer_id');
+    const fresh = details('condition') === 'neuf' && details('grade') === 'neuf' &&
+      attr('is-reconditioned') === 'false' && details('is_bundle') === 'false';
+    const available = details('availability') === 'true' &&
+      /ajouter au panier/i.test(button?.getAttribute('aria-label') || button?.innerText || '');
+    const qualified = same && fresh && available && primary.length === 1 &&
+      !/à partir de|dès\s/i.test(buyBox?.innerText || '');
+    out.push({href, text, price, offerPrice: qualified ? primary[0].innerText.trim() : '',
+      buttonPrice: attr('product-price'), seller: details('seller')});
   });
   return out;
 }
@@ -177,6 +198,12 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
     platform_name = "Boulanger"
     country = "FR"
     locale_override = ("fr-FR", "Europe/Paris")
+
+    def _record_http_status(self, status):
+        # 多个类目入口连续返回错误时，不再退回数百次商品页请求。
+        self.bad_requests = getattr(self, "bad_requests", 0) + 1 if status == 400 else 0
+        if status in (401, 403, 429) or self.bad_requests >= 3:
+            self.blocked_status = status
 
     async def _scroll_to_load(self, page) -> int:
         """滚到底直到 /ref/ 链接数稳定。返回最终链接数。"""
@@ -201,12 +228,14 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
         try:
             response = await page.goto(url, wait_until="domcontentloaded", timeout=60000)
             status = response.status if response else None
+            self._record_http_status(status)
             if isinstance(status, int) and status >= 400:
                 await capture_catalog_failure(
                     page, platform=self.platform_name, country=self.country,
                     stage='catalog_navigation', reason='http_error',
                     url=url, http_status=status, adapter=self,
                 )
+                return 0
         except Exception as e:
             await capture_catalog_failure(
                 page, platform=self.platform_name, country=self.country,
@@ -248,18 +277,31 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
             canonical = href.split("#", 1)[0]
             text = (item.get("text") or "").strip()
             price = (item.get("price") or "").strip()
+            value = self._strict_card_price(item.get("offerPrice", ""))
+            button_price = item.get("buttonPrice", "")
+            if (value is not None and text and item.get("seller")
+                    and re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", button_price) and float(button_price) == value):
+                self.offer_cards.setdefault(canonical, []).append({
+                    "title": text, "price": value, "page_url": page.url, "seller": item["seller"],
+                    "condition": "new", "availability": "in_stock",
+                })
             if canonical not in by_url:
                 n_added += 1
             by_url.setdefault(canonical, []).append((text, price))
         return n_added
 
     async def fetch_catalog(self, page) -> Sequence[CatalogItem]:
+        self.offer_cards = {}
+        self.bad_requests = 0
+        self.blocked_status = None
         by_url: dict[str, list[tuple[str, str]]] = {}
         for brand in BRAND_FACETS:
             print(f"[catalog/Boulanger] === brand={brand} ===")
             for pg in range(1, MAX_PAGES + 1):
                 url = _facet_url(brand, pg)
                 n_added = await self._scrape_page(page, url, by_url)
+                if self.blocked_status:
+                    raise RuntimeError(f"Boulanger 类目访问中止 HTTP {self.blocked_status}，拒绝残缺目录")
                 print(f"    numPage={pg}: 新增 {n_added} URL(累计 {len(by_url)})")
                 if n_added == 0 and pg > 1:
                     break  # 这一页没新增 → 该品牌翻完了
@@ -268,6 +310,15 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
         return self._build_items(by_url)
 
     # ---------- 候选文本 → CatalogItem ----------
+    @staticmethod
+    def _strict_card_price(text):
+        # 卡片仅接受一笔明确的欧元总价；保留原周目录的宽松候选价格口径。
+        compact = re.sub(r"\s+", "", str(text or "")).upper().replace("EUR", "€")
+        match = re.fullmatch(r"(\d+)(?:[,.](\d{2}))?€", compact) or re.fullmatch(r"(\d+)€(\d{2})?", compact)
+        if not match:
+            return None
+        return float(match[1] + "." + (match[2] or "00"))
+
     @staticmethod
     def _pick_product_name(entries: list[tuple[str, str]]) -> str | None:
         best, best_score = None, -1
@@ -333,6 +384,7 @@ class BoulangerCatalogAdapter(BaseCatalogAdapter):
                 url=url,
                 size_hint_inch=_extract_size_inch(name),
                 price_hint_eur=self._pick_price_eur(entries),
+                extra={"offer_cards": self.offer_cards[url]} if url in getattr(self, "offer_cards", {}) else {},
             ))
         n_priced = sum(1 for it in items if it.price_hint_eur is not None)
         print(f"[catalog/Boulanger] {len(by_url)} URL · {len(items)} 商品 "

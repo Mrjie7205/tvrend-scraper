@@ -265,8 +265,13 @@ def main() -> int:
         print("[dry-run] 审计文件已生成；未修改 raw/prices.csv。通过 --write 明确写入。")
         return 0
 
-    combined = existing + [{column: row.get(column, "") for column in RAW_COLUMNS} for row in recovered]
-    _write_csv(raw_path, combined, RAW_COLUMNS)
+    # 八月日志没有货号或卖家证据。只给恢复行留空，不得把现在主表的来源列裁掉。
+    columns = list(RAW_COLUMNS)
+    if raw_path.exists():
+        with raw_path.open(encoding="utf-8-sig", newline="") as source:
+            columns = csv.DictReader(source).fieldnames or columns
+    combined = existing + [{column: row.get(column, "") for column in columns} for row in recovered]
+    _write_csv(raw_path, combined, columns)
     print(f"[write] 恢复 {len(recovered)} 行 → {raw_path}")
     return 0
 
