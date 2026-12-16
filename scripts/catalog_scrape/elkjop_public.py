@@ -1,4 +1,5 @@
 """从挪威公开电视类目读取页面；遇拒绝即结束本轮，只接受完整的真实分页。"""
+
 from __future__ import annotations
 
 import asyncio
@@ -26,9 +27,12 @@ def save(report):
 
 def public_page_matches(requested, final):
     first, last = urlsplit(requested), urlsplit(final)
-    return (last.scheme == "https" and last.netloc == first.netloc == "www.elkjop.no"
-            and last.path.rstrip("/") == first.path.rstrip("/")
-            and sorted(parse_qsl(last.query)) == sorted(parse_qsl(first.query)))
+    return (
+        last.scheme == "https"
+        and last.netloc == first.netloc == "www.elkjop.no"
+        and last.path.rstrip("/") == first.path.rstrip("/")
+        and sorted(parse_qsl(last.query)) == sorted(parse_qsl(first.query))
+    )
 
 
 def checked_page_range(text, previous_end, expected_total, cards):
@@ -36,8 +40,13 @@ def checked_page_range(text, previous_end, expected_total, cards):
     if not span:
         raise ValueError("missing_visible_page_range")
     start, end, total = span
-    if (start != previous_end + 1 or not start <= end <= total or len(cards) != end - start + 1
-            or expected_total is not None and expected_total != total):
+    if (
+        start != previous_end + 1
+        or not start <= end <= total
+        or len(cards) != end - start + 1
+        or expected_total is not None
+        and expected_total != total
+    ):
         raise ValueError("page_range_or_card_count_mismatch")
     return end, total
 
@@ -56,17 +65,38 @@ def product(card, year):
         raise ValueError("brand_or_model_year_mismatch")
     price = market._price_nok(card["currentPrice"])
     eur = market.price_to_eur(price, "NOK")
-    return CatalogItem(brand, raw, market._canonical_url(card["href"]), market._size_from_text(raw),
-                       eur, price, "NOK" if price else "", eur, {
-                           "elkjop_sku": sku, "model_year": year, "filter_year": year,
-                           "source_brand": source_brand, "fx_rate_date": market.ECB_RATE_DATE})
+    return CatalogItem(
+        brand,
+        raw,
+        market._canonical_url(card["href"]),
+        market._size_from_text(raw),
+        eur,
+        price,
+        "NOK" if price else "",
+        eur,
+        {
+            "elkjop_sku": sku,
+            "model_year": year,
+            "filter_year": year,
+            "source_brand": source_brand,
+            "fx_rate_date": market.ECB_RATE_DATE,
+        },
+    )
 
 
 async def collect(page):
-    report = {"runId": os.environ.get("GITHUB_RUN_ID"), "runAttempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
-              "sourceSha": os.environ.get("GITHUB_SHA"), "market": "elkjop_no",
-              "startedAt": datetime.now(UTC).isoformat(), "status": "in_progress", "requests": [],
-              "complete": False, "countsByYear": {}, "items": 0}
+    report = {
+        "runId": os.environ.get("GITHUB_RUN_ID"),
+        "runAttempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+        "sourceSha": os.environ.get("GITHUB_SHA"),
+        "market": "elkjop_no",
+        "startedAt": datetime.now(UTC).isoformat(),
+        "status": "in_progress",
+        "requests": [],
+        "complete": False,
+        "countsByYear": {},
+        "items": 0,
+    }
     save(report)
     items, seen = [], set()
     try:
@@ -93,8 +123,12 @@ async def collect(page):
                     raise ValueError("source_rate_limited" if code == 429 else "source_http_refusal_or_error")
                 title = await page.title()
                 text = (await page.locator("body").inner_text(timeout=4000))[:8192]
-                if re.search(r"security checkpoint|verify you are human|verifiser at du er et menneske|captcha|"
-                             r"checking your browser|access denied|just a moment", title + "\n" + text, re.I):
+                if re.search(
+                    r"security checkpoint|verify you are human|verifiser at du er et menneske|captcha|"
+                    r"checking your browser|access denied|just a moment",
+                    title + "\n" + text,
+                    re.I,
+                ):
                     raise ValueError("source_access_challenge")
                 if not public_page_matches(url, page.url):
                     raise ValueError("unexpected_category_redirect")
@@ -113,7 +147,7 @@ async def collect(page):
                 save(report)
                 if market.MAX_ITEMS and len(items) >= market.MAX_ITEMS:
                     report["status"] = "limited"
-                    return items[:market.MAX_ITEMS]
+                    return items[: market.MAX_ITEMS]
             if end < market.MIN_EXPECTED_PER_YEAR or not market.REQUIRED_SOURCE_BRANDS <= set(brands):
                 raise ValueError("year_or_brand_coverage_incomplete")
             report["countsByYear"][str(year)] = end
@@ -122,7 +156,11 @@ async def collect(page):
         report.update(status="validated", complete=True)
         return items
     except Exception as exc:
-        code = str(exc) if type(exc) is ValueError and re.fullmatch(r"[a-z_]{1,64}",str(exc)) else "public_page_unavailable"
+        code = (
+            str(exc)
+            if type(exc) is ValueError and re.fullmatch(r"[a-z_]{1,64}", str(exc))
+            else "public_page_unavailable"
+        )
         report.update(status="rejected", reason=code)
         raise RuntimeError(code) from None
     finally:

@@ -50,11 +50,12 @@ jobs:
           if-no-files-found: warn
 
   monitor:
-    if: inputs.review_refs == ''
+    if: github.event_name != 'workflow_dispatch' || inputs.review_refs == ''
     runs-on: ubuntu-latest
     timeout-minutes: 75
     permissions:
       contents: read
+      actions: read
     env:
       MONITOR_INPUT_MAX_SKUS: ${{ inputs.max_skus || '0' }}
     steps:
@@ -76,6 +77,11 @@ jobs:
       - name: Install Playwright Chromium
         run: python -m playwright install chromium --with-deps
 
+      - name: 恢复已核定的低频探测日程
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/currys_redirect_watch.py --out scripts/monitor_artifacts/redirect-input.json
+
       - name: Run Currys daily monitor
         id: scrape
         working-directory: scripts
@@ -87,6 +93,7 @@ jobs:
           PLAYWRIGHT_CLOSE_TIMEOUT_SECONDS: "10"
           MONITOR_MAX_SKUS: ${{ env.MONITOR_INPUT_MAX_SKUS }}
           CHANNELS: "Currys"
+          CURRYS_REDIRECT_WATCH: ${{ github.workspace }}/scripts/monitor_artifacts/redirect-input.json
           PRICE_PUBLICATION_DIR: ${{ github.workspace }}/scripts/monitor_artifacts/price-publication
         run: python -m monitor_prices.run_daily
 

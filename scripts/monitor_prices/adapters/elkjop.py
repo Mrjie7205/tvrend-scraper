@@ -86,6 +86,8 @@ class ElkjopAdapter(BaseAdapter):
             print(f"  [Elkjop/api] {sku} JSON 解析失败: {str(exc)[:80]}")
             return None
 
+        if sellability.get("isDisabled") is True or sellability.get("isDiscontinued") is True:
+            raise SourceStopped("source_unavailable")
         try:
             value = float(value)
         except (TypeError, ValueError):
@@ -93,9 +95,9 @@ class ElkjopAdapter(BaseAdapter):
         if currency != "NOK" or not (100 <= value <= 500_000):
             print(f"  [Elkjop/api] {sku} 价格异常: {value} {currency}")
             return None
-        if sellability.get("isDisabled") or sellability.get("isDiscontinued"):
-            print(f"  [Elkjop/api] {sku} 已禁售/停产，跳过")
-            raise SourceStopped("source_unavailable")
+        if any(value not in (None, False) for value in
+               (sellability.get("isDisabled"),sellability.get("isDiscontinued"))):
+            raise SourceStopped("unverified_sellability")
 
         print(f"  [Elkjop/api] {sku} → NOK {value}")
         return value, "NOK"
