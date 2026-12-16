@@ -294,6 +294,9 @@ def test_blocked_currys_catalog_does_not_disable_pdp_or_anomaly_verification(mon
     adapter.wait_selectors = ()
     adapter.cookie_accept_selectors = ()
     sku = {"brand": "LG", "product_name": "55TV", "country": "GB", "platform": "Currys", "url": OBSERVATION["url"]}
+    adapter.batch_evidence = {adapter.batch_price_key(sku["url"]): {
+        "Page Title": "LG 55TV", "Final URL": sku["url"], "Observation Source": "batch_catalog",
+    }}
     hist = prices_io.FrozenPriceHistory({}, {("55TV", "GB", "Currys", "GBP"): BASELINE})
     result = asyncio.run(run_daily.process_sku(asyncio.Semaphore(1), object(), sku, hist))
     assert result["Status"] == "Success" and result["Price"] == 200

@@ -413,6 +413,7 @@ class CurrysAdapter(BaseAdapter):
         from catalog_scrape.adapters.currys import CurrysCatalogAdapter
 
         self.batch_candidate_prices = {}
+        self.batch_evidence = {}
         catalog_adapter = CurrysCatalogAdapter()
         self.catalog_report = {}
         try:
@@ -421,11 +422,18 @@ class CurrysAdapter(BaseAdapter):
             self.catalog_report = dict(getattr(catalog_adapter, "catalog_report", {}) or {})
         price_map: dict[str, tuple[float, str]] = {}
         for item in items:
-            if item.price_hint_eur is None:
+            # 旧目录适配器的未标币种提示曾经存放 GBP；新版只读取明确的本币字段。
+            currency = getattr(item, "currency", "")
+            local = getattr(item, "price_local", None) if currency else item.price_hint_eur
+            if currency not in ("", "GBP") or local is None:
                 continue
             key = self.batch_price_key(item.url)
             if key:
-                price_map[key] = (float(item.price_hint_eur), "GBP")
+                if key in price_map and self.batch_evidence[key]["Final URL"] != item.url:
+                    raise ValueError("同一 Currys 目录商品号出现多个不同链接")
+                price_map[key] = (float(local), "GBP")
+                self.batch_evidence[key] = {"Final URL":item.url,"Page Title":getattr(item,"raw_text",""),
+                                            "Observation Source":"batch_catalog"}
 
         self.batch_candidate_prices = dict(price_map)
         requested_keys = {self.batch_price_key(s["url"]) for s in skus}

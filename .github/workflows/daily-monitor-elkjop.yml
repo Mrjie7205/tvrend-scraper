@@ -137,3 +137,34 @@ jobs:
             --expected-source-ref "$GITHUB_REF" \
             --expected-channel Elkjop \
             --branch main
+
+  coverage:
+    name: 按原商品链接核对最近七次完整运行
+    needs: monitor
+    if: always() && needs.monitor.result == 'success' && (inputs.max_skus || '0') == '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: monitor-elkjop-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/this-monitor
+      - name: 将旧链接、真实失败与无法确认的货号分开记账
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python scripts/retail_monitor_gaps.py --channel Elkjop
+          --local "$RUNNER_TEMP/this-monitor/monitor_artifacts" --out "$RUNNER_TEMP/listing-coverage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: listing-coverage-elkjop-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/listing-coverage/
+          if-no-files-found: error
+          retention-days: 45

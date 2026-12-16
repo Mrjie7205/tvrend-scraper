@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from .base import BaseAdapter
 from ..core import clean_price, get_price_from_schema
+from ..retail_identity import SourceStopped, listing_id
 
 RE_SKU = re.compile(r"/(\d{5,9})(?:[/?#]|$)")
 TRPC_DYNAMIC_URL = "https://www.elkjop.no/api/trpc/product.getDynamicProductData"
@@ -39,8 +40,10 @@ class ElkjopAdapter(BaseAdapter):
 
     @staticmethod
     def _sku_from_url(url: str) -> str | None:
-        m = RE_SKU.search(url or "")
-        return m.group(1) if m else None
+        return listing_id("Elkjop",url) or None
+
+    def batch_price_key(self, url: str) -> str:
+        return self._sku_from_url(url) or ""
 
     async def extract_price_direct(self, url: str, request_context=None) -> tuple[float, str] | None:
         """优先从 Elkjøp tRPC 动态商品接口取当前含税 NOK 价。
@@ -66,6 +69,8 @@ class ElkjopAdapter(BaseAdapter):
             timeout=30000,
         )
         if not response.ok:
+            if response.status in (401,403,429):
+                raise SourceStopped("rate_limited" if response.status==429 else "access_blocked", channel_wide=True)
             print(f"  [Elkjop/api] {sku} HTTP {response.status}")
             return None
 
@@ -81,6 +86,8 @@ class ElkjopAdapter(BaseAdapter):
             print(f"  [Elkjop/api] {sku} JSON 解析失败: {str(exc)[:80]}")
             return None
 
+        if sellability.get("isDisabled") is True or sellability.get("isDiscontinued") is True:
+            raise SourceStopped("source_unavailable")
         try:
             value = float(value)
         except (TypeError, ValueError):
@@ -88,9 +95,9 @@ class ElkjopAdapter(BaseAdapter):
         if currency != "NOK" or not (100 <= value <= 500_000):
             print(f"  [Elkjop/api] {sku} 价格异常: {value} {currency}")
             return None
-        if sellability.get("isDisabled") or sellability.get("isDiscontinued"):
-            print(f"  [Elkjop/api] {sku} 已禁售/停产，跳过")
-            return None
+        if any(value not in (None, False) for value in
+               (sellability.get("isDisabled"),sellability.get("isDiscontinued"))):
+            raise SourceStopped("unverified_sellability")
 
         print(f"  [Elkjop/api] {sku} → NOK {value}")
         return value, "NOK"

@@ -1,0 +1,212 @@
+{
+  "version": 1,
+  "runId": "49844363465",
+  "watch": {
+    "https://www.currys.co.uk/products/hisense-a4q-32-led-hd-ready-hdr-smart-tv-with-freely-32a4qtuk-10285272.html": {
+      "ref": "10285272",
+      "brand": "Hisense",
+      "model": "32A4Q",
+      "lastRedirect": "2026-12-16",
+      "nextProbe": "2026-12-18",
+      "proofRuns": [
+        "49844363465",
+        "49693896369",
+        "49419739984",
+        "49159243725",
+        "49025960645",
+        "48888881260",
+        "48650605062"
+      ]
+    },
+    "https://www.currys.co.uk/products/hisense-a5q-32-qled-full-hd-hdr-smart-tv-with-freely-32a5qtuk-10283872.html": {
+      "ref": "10283872",
+      "brand": "Hisense",
+      "model": "32A5Q",
+      "lastRedirect": "2026-12-16",
+      "nextProbe": "2026-12-18",
+      "proofRuns": [
+        "49844363465",
+        "49693896369",
+        "49419739984",
+        "49159243725",
+        "49025960645",
+        "48888881260",
+        "48650605062"
+      ]
+    },
+    "https://www.currys.co.uk/products/hisense-u8q-55-mini-led-4k-165hz-smart-ai-tv-with-freely-55u8qtuk-10284265.html": {
+      "ref": "10284265",
+      "brand": "Hisense",
+      "model": "55U8Q",
+      "lastRedirect": "2026-12-16",
+      "nextProbe": "2026-12-19",
+      "proofRuns": [
+        "49844363465",
+        "49693896369",
+        "49419739984",
+        "49159243725",
+        "49025960645",
+        "48888881260",
+        "48650605062"
+      ]
+    },
+    "https://www.currys.co.uk/products/tcl-t6c-50-qled-4k-hdr-smart-fire-tv-with-freely-50t6cuk-10282043.html": {
+      "ref": "10282043",
+      "brand": "TCL",
+      "model": "50T6C",
+      "lastRedirect": "2026-12-16",
+      "nextProbe": "2026-12-23",
+      "proofRuns": [
+        "49844363465",
+        "49693896369",
+        "49419739984",
+        "49159243725",
+        "49025960645",
+        "48888881260",
+        "48650605062"
+      ]
+    },
+    "https://www.currys.co.uk/products/hisense-e7q-pro-100-qled-4k-hdr-smart-tv-with-freely-100e7qtuk-pro-10284355.html": {
+      "ref": "10284355",
+      "brand": "Hisense",
+      "model": "100E7QPRO",
+      "lastRedirect": "2026-12-16",
+      "nextProbe": "2026-12-18",
+      "proofRuns": [
+        "49844363465",
+        "49693896369",
+        "49419739984",
+        "49159243725",
+        "49025960645",
+        "48888881260",
+        "48650605062"
+      ]
+    },
+    "https://www.currys.co.uk/products/lg-nano80-55-nanocell-ai-4k-hdr-smart-tv-2025-55nano80a6b-10282088.html": {
+      "ref": "10282088",
+      "brand": "LG",
+      "model": "55NANO80A6B",
+      "lastRedirect": "2026-12-16",
+      "nextProbe": "2026-12-19",
+      "proofRuns": [
+        "49844363465",
+        "49693896369",
+        "49419739984",
+        "49159243725",
+        "49025960645",
+        "48888881260",
+        "48650605062"
+      ]
+    },
+    "https://www.currys.co.uk/products/lg-qned86-65-qned-evo-ai-mini-led-4k-hdr-smart-tv-2025-65qned86a6a-10281767.html": {
+      "ref": "10281767",
+      "brand": "LG",
+      "model": "65QNED85A",
+      "lastRedirect": "2026-12-16",
+      "nextProbe": "2026-12-20",
+      "proofRuns": [
+        "49844363465",
+        "49693896369",
+        "49419739984",
+        "49159243725",
+        "49025960645",
+        "48888881260",
+        "48650605062"
+      ]
+    },
+    "https://www.currys.co.uk/products/hisense-a4q-40-led-full-hd-hdr-smart-tv-with-freely-40a4qtuk-10286230.html": {
+      "ref": "10286230",
+      "brand": "Hisense",
+      "model": "40A4Q",
+      "lastRedirect": "2026-12-16",
+      "nextProbe": "2026-12-17",
+      "proofRuns": [
+        "49844363465",
+        "49693896369",
+        "49419739984",
+        "49159243725",
+        "49025960645",
+        "48888881260",
+        "48650605062"
+      ]
+    },
+    "https://www.currys.co.uk/products/tcl-c6ks-65-qdmini-led-4k-hdr-smart-google-tv-65c6ks-10281850.html": {
+      "ref": "10281850",
+      "brand": "TCL",
+      "model": "65C6KS",
+      "lastRedirect": "2026-12-16",
+      "nextProbe": "2026-12-19",
+      "proofRuns": [
+        "49844363465",
+        "49693896369",
+        "49419739984",
+        "49159243725",
+        "49025960645",
+        "48888881260",
+        "48650605062"
+      ]
+    },
+    "https://www.currys.co.uk/products/sony-bravia-5-75-xr-mini-led-4k-hdr-smart-tv-k75xr55bp-10282796.html": {
+      "ref": "10282796",
+      "brand": "Sony",
+      "model": "75XR55BP",
+      "lastRedirect": "2026-12-16",
+      "nextProbe": "2026-12-20",
+      "proofRuns": [
+        "49844363465",
+        "49693896369",
+        "49419739984",
+        "49159243725",
+        "49025960645",
+        "48888881260",
+        "48650605062"
+      ]
+    },
+    "https://www.currys.co.uk/products/hisense-u8q-85-mini-led-4k-165hz-smart-ai-tv-with-freely-85u8qtuk-10286232.html": {
+      "ref": "10286232",
+      "brand": "Hisense",
+      "model": "85U8Q",
+      "lastRedirect": "2026-12-16",
+      "nextProbe": "2026-12-19",
+      "proofRuns": [
+        "49844363465",
+        "49693896369",
+        "49419739984",
+        "49159243725",
+        "49025960645",
+        "48888881260",
+        "48650605062"
+      ]
+    },
+    "https://www.currys.co.uk/products/tcl-85p7k-85-smart-4k-ultra-hd-hdr-qled-tv-10282077.html": {
+      "ref": "10282077",
+      "brand": "TCL",
+      "model": "85P7K",
+      "lastRedirect": "2026-12-16",
+      "nextProbe": "2026-12-22",
+      "proofRuns": [
+        "49844363465",
+        "49693896369",
+        "49419739984",
+        "49159243725",
+        "49025960645",
+        "48888881260",
+        "48650605062"
+      ]
+    }
+  },
+  "catalogs": [
+    {
+      "file": "currys_gb_20261216.csv",
+      "sha256": "966aac7ecd3e7d1d0a19e9d1a5784d0df21ad2436759d39a64393578762e02d9"
+    },
+    {
+      "file": "currys_gb_20261214.csv",
+      "sha256": "00eca3cc485d527e1ac5bef473056782539776e4d6b0501be1b196ac41bc3396"
+    },
+    {
+      "file": "currys_gb_20261207.csv",
+      "sha256": "d08c4a10e6d4c5afdabc67fe2641a86c9a4bba8bc8127e5a692f9165e70290bc"
+    }
+  ]
+}

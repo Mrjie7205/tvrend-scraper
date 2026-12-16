@@ -10,6 +10,10 @@ on:
         description: "手动测试用：最多抓取 SKU 数；留空/0 表示全量"
         required: false
         default: "0"
+      review_refs:
+        description: "可选只读复核，逗号分隔 Currys 商品号；不运行常规采集或发布"
+        type: string
+        default: ""
 
 concurrency:
   group: daily-price-currys-${{ github.ref }}
@@ -17,11 +21,41 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  review:
+    if: github.event_name == 'workflow_dispatch' && inputs.review_refs != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m playwright install chromium --with-deps
+      - name: 正常读取当前映射商品页
+        env:
+          RETAIL_REVIEW_REFS: ${{ inputs.review_refs }}
+        run: python scripts/retail_public_check.py --out "$RUNNER_TEMP/retail-review/result.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: currys-public-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/retail-review/
+          retention-days: 14
+          if-no-files-found: warn
+
   monitor:
+    if: github.event_name != 'workflow_dispatch' || inputs.review_refs == ''
     runs-on: ubuntu-latest
     timeout-minutes: 75
     permissions:
       contents: read
+      actions: read
     env:
       MONITOR_INPUT_MAX_SKUS: ${{ inputs.max_skus || '0' }}
     steps:
@@ -43,6 +77,11 @@ jobs:
       - name: Install Playwright Chromium
         run: python -m playwright install chromium --with-deps
 
+      - name: 恢复已核定的低频探测日程
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/currys_redirect_watch.py --out scripts/monitor_artifacts/redirect-input.json
+
       - name: Run Currys daily monitor
         id: scrape
         working-directory: scripts
@@ -54,6 +93,7 @@ jobs:
           PLAYWRIGHT_CLOSE_TIMEOUT_SECONDS: "10"
           MONITOR_MAX_SKUS: ${{ env.MONITOR_INPUT_MAX_SKUS }}
           CHANNELS: "Currys"
+          CURRYS_REDIRECT_WATCH: ${{ github.workspace }}/scripts/monitor_artifacts/redirect-input.json
           PRICE_PUBLICATION_DIR: ${{ github.workspace }}/scripts/monitor_artifacts/price-publication
         run: python -m monitor_prices.run_daily
 
@@ -137,3 +177,34 @@ jobs:
             --expected-source-ref "$GITHUB_REF" \
             --expected-channel Currys \
             --branch main
+
+  coverage:
+    name: 按原商品链接核对最近七次完整运行
+    needs: monitor
+    if: always() && needs.monitor.result == 'success' && (inputs.max_skus || '0') == '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: monitor-currys-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/this-monitor
+      - name: 将旧链接、真实失败与无法确认的货号分开记账
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python scripts/retail_monitor_gaps.py --channel Currys
+          --local "$RUNNER_TEMP/this-monitor/monitor_artifacts" --out "$RUNNER_TEMP/listing-coverage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: listing-coverage-currys-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/listing-coverage/
+          if-no-files-found: error
+          retention-days: 45

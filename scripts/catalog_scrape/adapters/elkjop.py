@@ -804,6 +804,9 @@ class ElkjopCatalogAdapter(BaseCatalogAdapter):
         return items
 
     async def fetch_catalog(self, page) -> Sequence[CatalogItem]:
+        if os.environ.get("ELKJOP_PUBLIC_CATEGORY") == "true":
+            from ..elkjop_public import collect
+            return await collect(page)
         if API_ENABLED:
             try:
                 return await self._fetch_catalog_api(page)

@@ -1,92 +1,94 @@
 name: Weekly Catalog - Elkjop
 
-# Elkjop 每周在售目录使用站点前端同源的 Algolia 搜索 API。
-# 与 Boulanger/Currys 拆开，避免任一渠道失败阻塞其它 catalog 提交。
+# 相同票据只采挪威公开电视类目；拒绝、限流、挑战、分页不完整时保留旧目录。
 on:
   schedule:
     - cron: "15 6 * * 1"
   workflow_dispatch:
     inputs:
       max_items:
-        description: "手动 smoke test 输出上限；留空/0 表示完整目录"
+        description: "可选限量检查；0 为全量。限量结果仅诊断，不写正式目录"
         required: false
         default: "0"
 
+permissions:
+  contents: read
+
 concurrency:
   group: weekly-catalog-elkjop
+  queue: max
   cancel-in-progress: false
 
 jobs:
   catalog:
+    if: github.repository == 'Mrjie7205/tvrend-scraper'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: write
+    timeout-minutes: 35
     env:
       CATALOG_MAX_ITEMS: ${{ inputs.max_items || '0' }}
+      ELKJOP_PUBLIC_RECEIPT: ${{ github.workspace }}/scripts/catalog_artifacts/elkjop_no/public-report.json
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Install Playwright Chromium
-        run: python -m playwright install chromium --with-deps
-
-      - name: Scrape Elkjop catalog via API
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python -m playwright install chromium --with-deps
+      - name: 固定本轮开始时间及已有目录字节
+        run: python scripts/weekly_catalog_gate.py start --market elkjop_no
+      - name: 读取挪威公开电视类目
         working-directory: scripts
         env:
-          # Secret 只注入实际抓取步骤，安装依赖和提交步骤均不可见。
-          ELKJOP_KEY_RELAY_URL: ${{ secrets.ELKJOP_KEY_RELAY_URL }}
-          ELKJOP_KEY_RELAY_TOKEN: ${{ secrets.ELKJOP_KEY_RELAY_TOKEN }}
           HEADLESS_MODE: "true"
           PYTHONUNBUFFERED: "1"
-          CHANNELS: "Elkjop"
-          ELKJOP_CATALOG_API: "true"
-          ELKJOP_CATALOG_PAGE_FALLBACK: "false"
+          SCRAPER_BROWSER_PROFILE: native
           ELKJOP_MAX_ITEMS: ${{ env.CATALOG_MAX_ITEMS }}
+          ELKJOP_PUBLIC_CATEGORY: "true"
+          ELKJOP_CATALOG_API: "false"
+          ELKJOP_CATALOG_PAGE_FALLBACK: "false"
         run: python -m catalog_scrape.run_weekly --only Elkjop
-
-      - name: Upload catalog failure evidence（失败也保留现场）
+      - name: 保存本轮来源结果和未通过原因
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: failure-weekly-elkjop-${{ github.run_id }}-${{ github.run_attempt }}
-          path: scripts/failure_artifacts/
-          if-no-files-found: ignore
+          name: weekly-elkjop-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.ELKJOP_PUBLIC_RECEIPT }}
           retention-days: 14
+          if-no-files-found: warn
+      - name: 校验完整目录含真实本轮观测
+        if: success() && env.CATALOG_MAX_ITEMS == '0'
+        run: python scripts/weekly_catalog_gate.py stage --market elkjop_no --output "$RUNNER_TEMP/weekly-current-catalog"
+      - uses: actions/upload-artifact@v4
+        if: success() && env.CATALOG_MAX_ITEMS == '0'
+        with:
+          name: weekly-catalog-elkjop_no-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/weekly-current-catalog/
+          retention-days: 14
+          if-no-files-found: error
 
-      - name: Commit Elkjop catalog
-        run: |
-          set -e
-          git config user.name "tvrend-scraper bot"
-          git config user.email "actions@github.com"
-          if [ "${CATALOG_MAX_ITEMS:-0}" != "0" ]; then
-            echo "手动 smoke test（ELKJOP_MAX_ITEMS=${CATALOG_MAX_ITEMS}），跳过 catalog 提交。"
-            exit 0
-          fi
-          git add -- catalog/elkjop_no_*.csv
-          if git diff --cached --quiet; then
-            echo "无新 Elkjop catalog，跳过提交。"
-            exit 0
-          fi
-          git commit -m "chore: weekly elkjop catalog ${{ github.run_id }} [skip ci]"
-          BR="${{ github.ref_name }}"
-          for i in 1 2 3 4 5; do
-            if git pull --rebase -X theirs origin "$BR" && git push origin "HEAD:$BR"; then
-              exit 0
-            fi
-            git rebase --abort 2>/dev/null || true
-            sleep $((i * 3))
-          done
-          echo "::error::推送失败。"
-          exit 1
+  publish:
+    needs: catalog
+    if: github.repository == 'Mrjie7205/tvrend-scraper' && github.ref == 'refs/heads/main' && (inputs.max_items || '0') == '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: weekly-catalog-publication
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: weekly-catalog-elkjop_no-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/weekly-input
+      - name: 按真实运行身份发布并回读
+        run: python scripts/weekly_catalog_gate.py publish --market elkjop_no --input "$RUNNER_TEMP/weekly-input"

@@ -19,6 +19,7 @@ from typing import Mapping, Sequence
 
 from monitor_prices.prices_io import DEFAULT_KEEP_DAYS, LEGACY_PRICES_COLUMNS, PRICES_COLUMNS
 from monitor_prices.boulanger_identity import is_tv_facet, matches_product, offer_issue, product_ref
+from monitor_prices.retail_identity import currys_identity_issue, listing_id
 
 
 CHANNEL_SCOPE = {
@@ -140,6 +141,18 @@ def _validate_observations(rows: Sequence[Mapping[str, object]], identity: RunId
                     or not matches_product(product, title)
                     or offer_issue(title, row["Condition"], row["Availability"])):
                 raise PublicationError(f"第 {index} 行 Boulanger 新品在售主报价证据不完整")
+        if identity.channel in ("Currys", "Elkjop") and any(row.get(k) for k in ("Source Ref","Source URL","Final URL","Observation Source")):
+            ref, source = row["Source Ref"], row["Observation Source"]
+            if not ref or listing_id(identity.channel,row["Source URL"]) != ref:
+                raise PublicationError(f"第 {index} 行零售货号与请求链接不符")
+            if source == "direct_api" and identity.channel == "Elkjop":
+                if any(row.get(k) for k in ("Final URL","Seller","Availability","Condition")):
+                    raise PublicationError(f"第 {index} 行直接价格回执缺少详情页交易条件的独立证据")
+            elif source not in ("product_page", "batch_catalog") or listing_id(identity.channel,row["Final URL"]) != ref:
+                raise PublicationError(f"第 {index} 行终点商品页或观察来源不符")
+            if identity.channel == "Currys" and currys_identity_issue(
+                    {"url":row["Source URL"],"brand":row["Brand"]},row["Final URL"],row["Page Title"]):
+                raise PublicationError(f"第 {index} 行英国销售码或交易条件冲突")
         observed_date = _date(str(row.get("Date", "")))
         observed_time = str(row.get("Time", ""))
         if observed_date is None or abs((observed_date - captured_at.date()).days) > 1:

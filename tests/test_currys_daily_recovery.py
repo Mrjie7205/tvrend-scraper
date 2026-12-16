@@ -26,6 +26,11 @@ def worker(monkeypatch, outcomes, *, same_model=False, concurrent=False):
     skus = [{"brand": "LG", "product_name": "55TV" if same_model else f"55TV{i}", "country": "GB",
              "platform": "Currys", "url": f"https://www.currys.co.uk/products/tv-{10280000+i}.html"}
             for i in range(len(outcomes))]
+    adapter.batch_evidence = {
+        adapter.batch_price_key(s["url"]): {
+            "Final URL":s["url"], "Page Title":s["product_name"], "Observation Source":"batch_catalog"
+        } for s in skus
+    }
 
     class Page:
         url = "about:blank"

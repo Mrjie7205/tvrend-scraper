@@ -48,6 +48,7 @@ from monitor_prices.prices_io import (  # noqa: E402
 )
 from monitor_prices.adapters import get_adapter, supported_platforms  # noqa: E402
 from monitor_prices.adapters.currys import CurrysPdpGuard, currys_navigation_state, currys_recovery_failure_reason, track_currys_document, wait_currys_automatic_check  # noqa: E402
+from monitor_prices.retail_identity import SourceStopped, currys_identity_issue, excluded_condition, listing_id, structured_offer, url_label  # noqa: E402
 from failure_evidence import capture_failure, record_failure  # noqa: E402
 from failure_evidence import _atomic_json, _bounded  # noqa: E402
 from price_anomalies import classify_change, record_price_change, attach_price_verification, update_price_change_status, summarize  # noqa: E402
@@ -351,19 +352,46 @@ async def process_sku(
         # 类目价格快照命中时，无需创建 context 或打开 PDP。
         batch_key = adapter.batch_price_key(url)
         is_boulanger = platform.casefold() == "boulanger"
+        retail = platform in ("Currys", "Elkjop")
+        if retail:
+            ref = listing_id(platform, url)
+            result.update({"Source URL": url, "Source Ref": ref})
+            if not ref:
+                result["Status"] = "Excluded: missing_listing_identity"
+                return result
+            rule = excluded_condition(url_label(url)) if platform == "Currys" else ""
+            if rule:
+                result["Status"] = "Excluded: " + rule
+                return result
+            if platform == "Elkjop" and getattr(hist, "elkjop_source_stop", None):
+                result["Status"] = "Deferred: source_stop"
+                return result
         batch_offer = getattr(adapter, "batch_evidence", {}).get(batch_key)
+        has_batch_price = bool(batch_prices and batch_key in batch_prices)
         if is_boulanger:
             result.update({"Source URL": url, "Source Ref": batch_key})
             # 同一 ref 可能被多个型号引用，使用缓存报价前须核对当前这一行。
             if batch_offer and not matches_product(sku, batch_offer["Page Title"]):
                 batch_offer = None
-        if batch_prices and batch_key in batch_prices and (not is_boulanger or batch_offer):
+        if platform == "Currys" and has_batch_price and batch_offer:
+            issue = currys_identity_issue(sku, batch_offer["Final URL"], batch_offer["Page Title"])
+            if issue:
+                result["Status"] = "Failed: " + issue
+                result.update(batch_offer)
+                return result
+        if (platform == "Currys" and url in getattr(hist, "currys_deferred", ())
+                and not (batch_offer and batch_prices and batch_key in batch_prices)):
+            result["Status"] = "Deferred: recurring_category_redirect"
+            return result
+        if has_batch_price and ((not is_boulanger and platform != "Currys") or batch_offer):
             new_price, currency = batch_prices[batch_key]
             result["Price"] = new_price
             result["Currency"] = currency
             result["Status"] = "Success"
             result["Page Title"] = "Batch category snapshot"
             if is_boulanger:
+                result.update(batch_offer)
+            if platform == "Currys" and batch_offer:
                 result.update(batch_offer)
             result["Price_Trend"] = compute_price_trend(_quote_name(adapter, sku, result), country, platform, new_price, hist)
             print(f"  [ok/batch] {currency} {new_price} ({result['Price_Trend']})")
@@ -394,6 +422,12 @@ async def process_sku(
             if getattr(adapter, "direct_price_enabled", False):
                 try:
                     price_data = await adapter.extract_price_direct(url, ctx.request)
+                except SourceStopped as stop:
+                    result["Status"] = "Failed: " + stop.reason
+                    result["Observation Source"] = "direct_api"
+                    if stop.channel_wide:
+                        hist.elkjop_source_stop = stop.reason
+                    return result
                 except Exception as e:
                     print(f"  [{name}] direct API 异常，回退页面抓取: {str(e)[:100]}")
                     record_failure(platform=platform, country=country, stage="direct_api",
@@ -406,9 +440,15 @@ async def process_sku(
                     result["Currency"] = currency
                     result["Status"] = "Success"
                     result["Page Title"] = "Direct API"
+                    if platform == "Elkjop":
+                        # 此次观察没有访问详情页，不能把请求的商品链接写成实际终点或虚构标题。
+                        result["Observation Source"] = "direct_api"
                     result["Price_Trend"] = compute_price_trend(_quote_name(adapter, sku, result), country, platform, new_price, hist)
                     print(f"  [ok/api] {currency} {new_price} ({result['Price_Trend']})")
                     await _observe_success(result, sku, hist, adapter, browser, context=ctx, source="direct_api")
+                    return result
+                if platform == "Elkjop":
+                    result.update({"Status": "Failed: no_current_primary_offer", "Observation Source": "direct_api"})
                     return result
                 print(f"  [{name}] direct API 无价，回退页面抓取")
 
@@ -548,6 +588,14 @@ async def process_sku(
                 # 死链 / 缺货
                 stage = "page_identity"
                 page_title = (await page.title()) or ""
+                if retail:
+                    result.update({"Final URL":page.url.split("?")[0].split("#")[0],"Page Title":page_title,"Observation Source":"product_page"})
+                    issue = currys_identity_issue(sku, page.url, page_title) if platform == "Currys" else (
+                        "listing_id_mismatch" if listing_id(platform, page.url) != ref else excluded_condition(page_title))
+                    if issue:
+                        result["Status"] = "Failed: " + issue
+                        failure_reason = issue
+                        break
                 if adapter.is_dead_link(page_title):
                     print(f"  [{name}] 死链/下架: {page_title[:80]}")
                     result["Status"] = "Failed: Dead Link"
@@ -587,6 +635,21 @@ async def process_sku(
                     price_data = await adapter.extract_price(page)
                 if price_data:
                     new_price, currency = price_data
+                    if retail:
+                        if currency != ("GBP" if platform == "Currys" else "NOK"):
+                            result["Status"] = "Failed: wrong_currency"
+                            failure_reason = "wrong_currency"
+                            break
+                        try:
+                            docs = await page.locator('script[type="application/ld+json"]').all_text_contents()
+                        except Exception:
+                            docs = []
+                        facts, issue = structured_offer(docs, platform, ref, new_price, currency) if isinstance(docs, list) else ({}, "")
+                        if issue:
+                            result["Status"] = "Failed: " + issue
+                            failure_reason = issue
+                            break
+                        result.update(facts)
                     result["Price"] = new_price
                     result["Currency"] = currency
                     result["Status"] = "Success"
@@ -777,6 +840,9 @@ async def run() -> int:
     hist = FrozenPriceHistory(load_latest_historical_prices(), load_latest_historical_observations())
     if any(s["platform"].lower() == "currys" for s in runnable):
         hist.currys_pdp_guard = CurrysPdpGuard()
+        watch = os.environ.get("CURRYS_REDIRECT_WATCH")
+        if watch:
+            hist.currys_deferred = set(json.loads(Path(watch).read_bytes())["deferred"])
 
     from playwright.async_api import async_playwright
 
@@ -902,17 +968,19 @@ async def run() -> int:
             raise RuntimeError("；".join(fatal_errors))
 
     n_ok = sum(1 for r in results if r["Status"] == "Success")
-    n_fail = len(results) - n_ok
-    n_batch = sum(1 for r in results if r.get("Observation Source") == "batch_catalog"
-                  or r["Page Title"] == "Batch category snapshot")
+    n_deferred = sum(r["Status"].startswith("Deferred:") for r in results)
+    n_excluded = sum(r["Status"].startswith("Excluded:") for r in results)
+    n_fail = len(results) - n_ok - n_deferred - n_excluded
+    n_batch = sum(1 for r in results if r["Status"] == "Success" and
+                  (r.get("Observation Source") == "batch_catalog" or r["Page Title"] == "Batch category snapshot"))
     try:
         evidence = summarize()
     except Exception as exc:
         print(json.dumps({"event": "price_evidence_summary_failed", "error_type": type(exc).__name__}))
         evidence = {"events": None, "screenshots_saved": None, "write_failures_this_process": None,
                     "screenshot_statuses": {}, "summary_status": "unavailable"}
-    quality = {"attempted": len(runnable), "success": n_ok, "failed": n_fail,
-               "failed_by_category": dict(Counter(r["Status"] for r in results if r["Status"] != "Success")),
+    quality = {"attempted": len(runnable) - n_deferred - n_excluded, "success": n_ok, "failed": n_fail,
+               "failed_by_category": dict(Counter(r["Status"] for r in results if r["Status"] != "Success" and not r["Status"].startswith(("Deferred:", "Excluded:")))),
                "latest_date": max((r["Date"] for r in results if r["Status"] == "Success"), default=None),
                "price_anomalies": evidence["events"], "price_screenshots": evidence["screenshots_saved"],
                "price_evidence_write_failures": evidence["write_failures_this_process"],
@@ -924,8 +992,10 @@ async def run() -> int:
                                   "evidence_complete": evidence.get("evidence_complete")},
                "catalog_reports": {platform: getattr(get_adapter(platform), "catalog_report", {}) for platform in sorted({s["platform"] for s in runnable})},
                "currys_pdp_guard": hist.currys_pdp_guard.report() if hasattr(hist, "currys_pdp_guard") else None,
-               "collection_status": "empty" if not n_ok else "partial" if n_fail else "full",
+               "collection_status": "empty" if not n_ok else "partial" if n_fail or n_deferred or n_excluded else "full",
                "artifact_status": "preparing", "publication_status": "not_started"}
+    if n_deferred or n_excluded:
+        quality.update(registered=len(runnable), deferred=n_deferred, excluded=n_excluded)
 
     def save_quality():
         try:
