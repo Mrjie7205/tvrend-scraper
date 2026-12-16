@@ -421,11 +421,14 @@ class CurrysAdapter(BaseAdapter):
             self.catalog_report = dict(getattr(catalog_adapter, "catalog_report", {}) or {})
         price_map: dict[str, tuple[float, str]] = {}
         for item in items:
-            if item.price_hint_eur is None:
+            # 旧目录适配器的未标币种提示曾经存放 GBP；新版只读取明确的本币字段。
+            currency = getattr(item, "currency", "")
+            local = getattr(item, "price_local", None) if currency else item.price_hint_eur
+            if currency not in ("", "GBP") or local is None:
                 continue
             key = self.batch_price_key(item.url)
             if key:
-                price_map[key] = (float(item.price_hint_eur), "GBP")
+                price_map[key] = (float(local), "GBP")
 
         self.batch_candidate_prices = dict(price_map)
         requested_keys = {self.batch_price_key(s["url"]) for s in skus}

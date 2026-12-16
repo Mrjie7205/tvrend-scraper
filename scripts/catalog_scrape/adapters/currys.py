@@ -30,6 +30,7 @@ from typing import Sequence
 from .base import BaseCatalogAdapter, CatalogItem
 from catalog_scrape.diagnostics import capture_catalog_failure
 from monitor_prices.core import close_playwright_resource, get_browser_profile, new_scraper_context
+from monitor_prices.fx import ECB_RATE_DATE, price_to_eur
 from monitor_prices.adapters.currys import (_currys_target_matches, currys_navigation_state, currys_pagination_state,
                                           currys_recovery_failure_reason, track_currys_document, wait_currys_automatic_check)
 from catalog_scrape.currys_pagination import JS_PAGINATION_METADATA, completion_proof, verify_page_position
@@ -446,12 +447,18 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
             href = c.get("href") or ""
             if not href.startswith("http"):
                 href = "https://www.currys.co.uk" + href
+            local = _clean_price_gbp(c.get("price") or "")
+            eur = price_to_eur(local, "GBP")
             items.append(CatalogItem(
                 brand_raw=brand,
                 raw_text=raw,
                 url=href,
                 size_hint_inch=size,
-                price_hint_eur=_clean_price_gbp(c.get("price") or ""),  # 注:Currys 是 GBP,字段名沿用 schema
+                price_hint_eur=eur,
+                price_local=local,
+                currency="GBP",
+                price_eur=eur,
+                extra={"fx_rate_date": ECB_RATE_DATE},
             ))
         n_priced = sum(1 for it in items if it.price_hint_eur is not None)
         print(f"[catalog/Currys] {len(items)} 商品({n_priced} 带价格)")
