@@ -183,14 +183,23 @@ def test_explicit_refusal_stops_context_and_keeps_only_cooldown_fields(tmp_path)
             status=status,
             url="https://" + host + "/private-detail",
             headers={"retry-after": header},
-            request=SimpleNamespace(resource_type="document"),
+            request=SimpleNamespace(
+                resource_type="document",
+                method="GET",
+                is_navigation_request=lambda: True,
+                frame=SimpleNamespace(parent_frame=None),
+            ),
         )
 
     asyncio.run(ctx.cb(event("elsewhere.invalid", 429, "999999")))
     assert not f.exists()
     asyncio.run(ctx.cb(event("amazon.it", 429, "172800")))
     data = json.loads(f.read_bytes())
-    assert ctx.closed == 1 and set(data) == {"status", "observedAt", "notBefore"} and data["status"] == 429
+    assert (
+        ctx.closed == 1
+        and set(data) == {"status", "scope", "observedAt", "notBefore"}
+        and data["status"] == 429
+    )
     assert gate.parse_time(data["notBefore"]) - gate.parse_time(data["observedAt"]) == timedelta(days=2)
     assert retry_until(403, None, NOW) == NOW + timedelta(days=1)
     assert retry_until(503, "Fri, 18 Dec 2026 12:00:00 GMT", NOW) == NOW + timedelta(days=2)
@@ -381,3 +390,35 @@ def test_partial_job_rerun_never_uses_a_previous_capture_plan(ids, monkeypatch, 
     with pytest.raises(ValueError, match="计划不属于"):
         recovery.main()
     assert not start.exists()
+
+
+def test_only_top_level_market_navigation_and_explicit_delivery_post_can_suspend_a_country():
+    from amazon_source_limits import source_scope
+
+    def event(kind, path, method="GET", subframe=False, host="www.amazon.it"):
+        req = SimpleNamespace(
+            resource_type=kind,
+            method=method,
+            is_navigation_request=lambda: kind == "document",
+            frame=SimpleNamespace(parent_frame=object() if subframe else None),
+        )
+        return SimpleNamespace(url="https://" + host + path, request=req, status=403)
+
+    assert source_scope(event("document", "/s?k=tv"), "amazon.it") == "target_document"
+    assert source_scope(event("document", "/dp/B000000001", subframe=True), "amazon.it") is None
+    assert source_scope(event("xhr", "/gp/metrics"), "amazon.it") is None
+    assert (
+        source_scope(event("fetch", "/portal-migration/hz/glow/address-change", method="POST"), "amazon.it")
+        == "delivery_request"
+    )
+    assert (
+        source_scope(
+            event("fetch", "/portal-migration/hz/glow/address-change/support", method="POST"), "amazon.it"
+        )
+        is None
+    )
+    assert (
+        source_scope(event("fetch", "/portal-migration/hz/glow/address-change", method="GET"), "amazon.it")
+        is None
+    )
+    assert source_scope(event("document", "/s?k=tv", host="www.amazon.es"), "amazon.it") is None

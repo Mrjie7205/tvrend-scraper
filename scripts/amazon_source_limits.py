@@ -30,14 +30,35 @@ def retry_until(status, retry_after, observed):
     return max(floor, requested)
 
 
+def source_scope(response, host):
+    """只把顶层导航或本适配器实际请求的配送操作当作整国访问结果。"""
+    url = urlsplit(response.url)
+    req = response.request
+    if (url.hostname or "").removeprefix("www.") != host or url.scheme != "https":
+        return None
+    if req.resource_type == "document" and req.is_navigation_request():
+        try:
+            if req.frame.parent_frame is None:
+                return "target_document"
+        except Exception:
+            # 某些辅助/浏览器内部导航没有可证明的主 frame，不据其拒绝全市场。
+            return None
+    if (
+        req.resource_type in ("xhr", "fetch")
+        and req.method == "POST"
+        and url.path == "/portal-migration/hz/glow/address-change"
+    ):
+        return "delivery_request"
+    return None
+
+
 def observe(context, market_url, filename):
     host = (urlsplit(market_url).hostname or "").removeprefix("www.")
     destination = Path(filename)
 
     async def on_response(response):
-        if (urlsplit(response.url).hostname or "").removeprefix(
-            "www."
-        ) != host or response.request.resource_type not in ("document", "xhr", "fetch"):
+        scope = source_scope(response, host)
+        if not scope:
             return
         observed = datetime.now(UTC)
         end = retry_until(response.status, response.headers.get("retry-after"), observed)
@@ -50,6 +71,7 @@ def observe(context, market_url, filename):
                 json.dumps(
                     {
                         "status": response.status,
+                        "scope": scope,
                         "observedAt": observed.isoformat(),
                         "notBefore": end.isoformat(),
                     }

@@ -62,6 +62,16 @@ def is_priced_row(row: dict, expected_currency: str) -> bool:
     return True
 
 
+def validated_limit(data):
+    keys = {"status", "observedAt", "notBefore"}
+    if (not isinstance(data, dict) or set(data) not in (keys, keys | {"scope"})
+            or data["status"] not in (401, 403, 429, 503)
+            or ("scope" in data and data["scope"] not in ("target_document", "delivery_request"))
+            or parse_time(data["notBefore"]) < parse_time(data["observedAt"])):
+        raise ValueError("invalid_source_limit")
+    return data
+
+
 def prepare(path: Path, country: str, run_id: str, attempt: str, head_sha: str, catalog_dir: Path) -> dict:
     context = {
         "schemaVersion": 1, "country": country, "runId": run_id,
@@ -136,11 +146,7 @@ def stage(context_path: Path, catalog_dir: Path, out_dir: Path, outcome: str) ->
         result["sourceStartedAt"] = parse_time(Path(started).read_text(encoding="utf-8")).isoformat()
     limit = os.environ.get("AMAZON_SOURCE_LIMIT_FILE")
     if limit and Path(limit).is_file():
-        data = json.loads(Path(limit).read_bytes())
-        if (set(data) != {"status","observedAt","notBefore"} or data["status"] not in (401,403,429,503)
-                or parse_time(data["notBefore"]) < parse_time(data["observedAt"])):
-            raise ValueError("invalid_source_limit")
-        result["sourceLimit"] = data
+        result["sourceLimit"] = validated_limit(json.loads(Path(limit).read_bytes()))
         result["reasonCode"] = "provider_stop"
         write_json(out_dir / "manifest.json", result)
         return result
@@ -191,11 +197,7 @@ def collect(
                     (country,run_id,attempt,head_sha)):
                 failure={"status":"failed","reasonCode":manifest.get("reasonCode","scrape_not_successful")}
                 if "sourceLimit" in manifest:
-                    lim=manifest["sourceLimit"]
-                    if (not isinstance(lim,dict) or set(lim)!={"status","observedAt","notBefore"} or
-                            lim["status"] not in (401,403,429,503) or parse_time(lim["notBefore"])<parse_time(lim["observedAt"])):
-                        raise ValueError("invalid_source_limit")
-                    failure["sourceLimit"]=lim
+                    failure["sourceLimit"] = validated_limit(manifest["sourceLimit"])
                 if manifest.get("sourceStartedAt"):
                     failure["sourceStartedAt"]=parse_time(manifest["sourceStartedAt"]).isoformat()
                 result["markets"][country]=failure
