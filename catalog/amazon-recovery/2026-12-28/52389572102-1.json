@@ -1,0 +1,58 @@
+{
+  "runId": "52389572102",
+  "runAttempt": "1",
+  "headSha": "cb293263ac028866bb36a9c58d3219b9ad507b56",
+  "scrapeResult": "success",
+  "markets": {
+    "de": {
+      "status": "validated",
+      "file": "amazon_de_20261228.csv",
+      "rowCount": 808,
+      "pricedRowCount": 636,
+      "sha256": "ce52dc713630072a9adfbab4bc2e311a295a22680cfbd0ca938cbdb2e0085d30",
+      "sourceStartedAt": "2026-12-28T21:31:55.519203+00:00"
+    },
+    "gb": {
+      "status": "validated",
+      "file": "amazon_gb_20261228.csv",
+      "rowCount": 701,
+      "pricedRowCount": 587,
+      "sha256": "a68ba28913623d91ee20d46317e7433ea47fc229fa4382cfddf30fc734a9659b",
+      "sourceStartedAt": "2026-12-28T21:32:39.059816+00:00"
+    },
+    "it": {
+      "status": "validated",
+      "file": "amazon_it_20261228.csv",
+      "rowCount": 755,
+      "pricedRowCount": 639,
+      "sha256": "4cd470b9bc94ba0caa1fad2fb04a2bdf27d9ca8f5c6f42a107b394b17dc0839f",
+      "sourceStartedAt": "2026-12-28T21:32:12.231996+00:00"
+    },
+    "es": {
+      "status": "already_published",
+      "file": "amazon_es_20261228.csv",
+      "rowCount": 720,
+      "pricedRowCount": 569,
+      "sha256": "31f98738064bc71f313a7d88f6f11f2383f74ebc79f1e5749aabdd6ba2f6d67f"
+    }
+  },
+  "publishFiles": [
+    "amazon_de_20261228.csv",
+    "amazon_gb_20261228.csv",
+    "amazon_it_20261228.csv"
+  ],
+  "complete": true,
+  "observationDay": "2026-12-28",
+  "requested": [
+    "de",
+    "gb",
+    "it",
+    "es"
+  ],
+  "selected": [
+    "de",
+    "gb",
+    "it"
+  ],
+  "dayComplete": true
+}
