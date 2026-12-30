@@ -249,7 +249,8 @@ class AmazonDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
     def test_diagnostic_artifacts_are_not_downloaded_as_formal_catalogs(self):
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/daily-amazon.yml').read_text(encoding='utf-8')
         self.assertIn('name: amazon-diagnostics-', workflow)
-        steps = re.split(r'\n(?=      - name:)', workflow)
+        regular, recovery = workflow.split('\n  offer_plan:\n', 1)
+        steps = re.split(r'\n(?=      - name:)', regular)
         downloads = [step for step in steps if 'uses: actions/download-artifact@' in step]
         self.assertEqual(2, len(downloads))
         for download in downloads:
@@ -263,6 +264,15 @@ class AmazonDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('merge-multiple: false', download)
         self.assertIn('amazon_recovery.py validate', workflow)
         self.assertIn('amazon_recovery.py publish', workflow)
+        # 后续补抓仅允许本轮计划和本轮各市场原始观察，不能重新下载、发布常规目录或调试页面。
+        extra = [part for part in re.split(r'\n(?=      - )', recovery)
+                 if 'uses: actions/download-artifact@' in part]
+        self.assertEqual(len(extra), 3)
+        selectors = [re.search(r'^          (?:name|pattern): (.+)$', part, re.MULTILINE)[1] for part in extra]
+        tag = '${{ github.run_id }}-${{ github.run_attempt }}'
+        self.assertEqual(selectors, ['offer-plan-'+tag, 'offer-plan-'+tag, 'offer-rows-*-'+tag])
+        self.assertNotIn('amazon_recovery.py publish', recovery)
+        self.assertNotIn('contents: write', recovery)
 
 
 if __name__ == '__main__':
