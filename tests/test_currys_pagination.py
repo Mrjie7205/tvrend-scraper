@@ -81,10 +81,17 @@ def test_partial_or_ambiguous_catalog_never_becomes_complete(fault):
 def test_real_offline_catalog_stops_at_proven_last_page_without_requesting_overflow(tmp_path, monkeypatch, weekly):
     from playwright.async_api import Error, async_playwright
     from types import SimpleNamespace
+    from hashlib import sha256
+    import csv
     monkeypatch.setenv('SCRAPER_BROWSER_PROFILE', 'current')
     monkeypatch.setenv('CURRYS_CATALOG_DIAGNOSTICS_DIR', str(tmp_path / 'ledger'))
     monkeypatch.setenv('FAILURE_EVIDENCE_DIR', str(tmp_path / 'failures'))
     monkeypatch.setattr(catalog, 'PAGE_SIZE', 2)
+    snapshot = tmp_path / 'catalog-evidence'
+    monkeypatch.setenv('CURRYS_DAILY_CATALOG_DIR', str(snapshot))
+    for key, value in dict(GITHUB_RUN_ID='41', GITHUB_RUN_ATTEMPT='1', GITHUB_SHA='a'*40,
+                           GITHUB_REF='refs/heads/main', GITHUB_REPOSITORY='Mrjie7205/tvrend-scraper').items():
+        monkeypatch.setenv(key, value)
     starts = []
     async def new_context(self, browser):
         context = await browser.new_context(offline=True, service_workers='block')
@@ -127,6 +134,20 @@ def test_real_offline_catalog_stops_at_proven_last_page_without_requesting_overf
                 assert adapter.catalog_report['pagination_unverified_pages'] == []
                 assert adapter.catalog_report['completion_proof']['unique_product_ids'] == 5
                 assert adapter.catalog_report['pages']['4']['attempts'][0]['pagination_metadata']['per_page_counts']
+                if weekly:
+                    assert not snapshot.exists()
+                else:
+                    receipt = json.loads((snapshot / 'receipt.json').read_text(encoding='utf8'))
+                    assert receipt['kind'] == 'daily_catalog_observation' and receipt['runId'] == '41'
+                    csv_path = snapshot / receipt['file']['file']
+                    assert sha256(csv_path.read_bytes()).hexdigest() == receipt['file']['sha256']
+                    with csv_path.open(encoding='utf-8-sig', newline='') as handle:
+                        rows = list(csv.DictReader(handle))
+                    assert [r['currys_id'] for r in rows] == [str(10280000+i) for i in range(5)]
+                    assert {r['card_price_text'] for r in rows} == {'£500'}
+                    for row in rows:
+                        proof = receipt['pages'][int(row['page_start']) // 2]
+                        assert proof['observedAt'] == row['scraped_at'] and proof['pagination']['verified']
                 (tmp_path / 'synthetic-completion.json').write_text(json.dumps({'synthetic': True, 'external_allowed': 0,
                     'requested_starts': starts, 'report': adapter.catalog_report}, ensure_ascii=False, indent=2), encoding='utf-8')
             finally:
