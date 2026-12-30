@@ -95,7 +95,18 @@ jobs:
           CHANNELS: "Currys"
           CURRYS_REDIRECT_WATCH: ${{ github.workspace }}/scripts/monitor_artifacts/redirect-input.json
           PRICE_PUBLICATION_DIR: ${{ github.workspace }}/scripts/monitor_artifacts/price-publication
+          CURRYS_DAILY_CATALOG_DIR: ${{ (env.MONITOR_INPUT_MAX_SKUS == '0' || env.MONITOR_INPUT_MAX_SKUS == '') && format('{0}/currys-observed-{1}-{2}', runner.temp, github.run_id, github.run_attempt) || '' }}
         run: python -m monitor_prices.run_daily
+
+      - name: 保存日价采集时已独立验全的目录（仅读取工件）
+        if: always() && (env.MONITOR_INPUT_MAX_SKUS == '0' || env.MONITOR_INPUT_MAX_SKUS == '')
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: observed-currys-catalog-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/currys-observed-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Upload checkpoint and failure evidence
         if: always()

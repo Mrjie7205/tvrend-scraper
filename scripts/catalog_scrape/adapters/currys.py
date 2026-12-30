@@ -250,6 +250,7 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
                 # 正常页一次短等只处理渲染延迟，不导航或清会话。
                 await page.wait_for_timeout(1200)
                 cards = await page.evaluate(_JS_EXTRACT)
+            self._last_page_info['cards_observed_at'] = datetime.now(UTC).isoformat()
             try:
                 before = currys_navigation_state(page)
                 metadata = await asyncio.wait_for(page.evaluate(JS_PAGINATION_METADATA), timeout=3)
@@ -324,6 +325,8 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
 
         seen_page_signatures = set()
         weekly_ids = set()
+        snapshot_dir = os.environ.get('CURRYS_DAILY_CATALOG_DIR') if not weekly else None
+        observed_pages = {}
 
         async def attempt(start):
             row = self.catalog_report['pages'].setdefault(str(start), {'start': start, 'attempts': []})
@@ -356,6 +359,8 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
             # 明确商品观测仍交给日价原门禁；未知页位只限制完整周目录，不计连续抓取失败。
             row['pagination_evidence'] = info.get('pagination_evidence') or {}
             row['pagination_verified'] = row['pagination_evidence'].get('verified') is True
+            if snapshot_dir and status == 200:
+                observed_pages[start] = (info.get('cards_observed_at'), cards)
             if weekly and status == 200:
                 # 不把半页的旧卡片并入第二次结果。先核对页位和本窗口应有张数，再进入末页总量校验。
                 total = row['pagination_evidence'].get('trusted_total')
@@ -456,7 +461,18 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
             self.catalog_report['finished_at'] = datetime.now(UTC).isoformat()
             self.catalog_report['observed_items'] = len(by_slug)
             self._save_catalog_report()
-        return self._build_items(by_slug)
+        items = self._build_items(by_slug)
+        if snapshot_dir and self.catalog_report['complete']:
+            from catalog_scrape.currys_daily_snapshot import save_snapshot
+            try:
+                save_snapshot(Path(snapshot_dir), self.catalog_report, observed_pages, items, PAGE_SIZE)
+            except (OSError, ValueError, KeyError) as exc:
+                # 未具备完整目录证据，不影响已有逐商品价格路径或产生部分目录附件。
+                self.catalog_report['daily_snapshot'] = {'status': 'not_saved', 'reason': str(exc)}
+            else:
+                self.catalog_report['daily_snapshot'] = {'status': 'saved', 'items': len(items)}
+            self._save_catalog_report()
+        return items
 
     async def fetch_catalog(self, page) -> Sequence[CatalogItem]:
         items = await self.fetch_catalog_from_browser(page.context.browser, weekly=True)
