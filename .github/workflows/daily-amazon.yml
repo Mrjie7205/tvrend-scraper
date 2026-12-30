@@ -100,13 +100,21 @@ jobs:
       - name: Install Playwright Chromium
         run: python -m playwright install chromium --with-deps
 
-      - name: Run scraper safety tests
+      - name: Run Amazon and shared catalog safety tests
         # 测试制造的故障必须与随后真实抓取的现场分开，避免混入国家诊断附件。
         env:
           FAILURE_EVIDENCE_DIR: ${{ runner.temp }}/scraper-tests-${{ matrix.country }}/failures
           PRICE_ARTIFACTS_DIR: ${{ runner.temp }}/scraper-tests-${{ matrix.country }}/price-changes
-          CURRYS_CATALOG_DIAGNOSTICS_DIR: ${{ runner.temp }}/scraper-tests-${{ matrix.country }}/catalogs
-        run: python -m pytest tests -q
+        # 全仓测试由 verify-scraper-hardening 运行；国家任务核验自身入口、价格、留证和发布。
+        run: >-
+          python -m pytest -q -k "not currys and not elkjop and not boulanger"
+          tests/test_amazon_*.py
+          tests/test_catalog_runner.py tests/test_catalog_failure_evidence.py
+          tests/test_failure_evidence.py tests/test_price_anomalies.py
+          tests/test_catalog_browser_prices.py::BrowserFactoryTests
+          tests/test_catalog_browser_prices.py::CurrentBrowserProfileTests
+          tests/test_catalog_browser_prices.py::AmazonPriceBaselineTests
+          tests/test_catalog_browser_prices.py::AmazonObservationTests
 
       - name: 核对票据、当前尝试及 UTC 日期
         env:

@@ -77,8 +77,10 @@ def test_partial_or_ambiguous_catalog_never_becomes_complete(fault):
     assert not pagination.completion_proof(pages, cards, current_start=last, size=2)['complete']
 
 
-def test_real_offline_catalog_stops_at_proven_last_page_without_requesting_overflow(tmp_path, monkeypatch):
+@pytest.mark.parametrize('weekly', [False, True])
+def test_real_offline_catalog_stops_at_proven_last_page_without_requesting_overflow(tmp_path, monkeypatch, weekly):
     from playwright.async_api import Error, async_playwright
+    from types import SimpleNamespace
     monkeypatch.setenv('SCRAPER_BROWSER_PROFILE', 'current')
     monkeypatch.setenv('CURRYS_CATALOG_DIAGNOSTICS_DIR', str(tmp_path / 'ledger'))
     monkeypatch.setenv('FAILURE_EVIDENCE_DIR', str(tmp_path / 'failures'))
@@ -113,7 +115,12 @@ def test_real_offline_catalog_stops_at_proven_last_page_without_requesting_overf
                 raise
             try:
                 adapter = catalog.CurrysCatalogAdapter()
-                items = await adapter.fetch_catalog_from_browser(browser)
+                if weekly:
+                    offline = SimpleNamespace(new_context=lambda **kwargs: new_context(adapter, browser))
+                    page = SimpleNamespace(context=SimpleNamespace(browser=offline))
+                    items = await adapter.fetch_catalog(page)
+                else:
+                    items = await adapter.fetch_catalog_from_browser(browser)
                 assert len(items) == 5 and starts == [0,2,4]
                 assert adapter.catalog_report['complete'] and adapter.catalog_report['end_observed']
                 assert adapter.catalog_report['termination'] == 'verified_last_window'
