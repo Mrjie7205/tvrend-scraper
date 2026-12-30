@@ -24,6 +24,7 @@ import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 from typing import Sequence
 
@@ -33,7 +34,7 @@ from monitor_prices.core import close_playwright_resource, get_browser_profile, 
 from monitor_prices.fx import ECB_RATE_DATE, price_to_eur
 from monitor_prices.adapters.currys import (_currys_target_matches, currys_navigation_state, currys_pagination_state,
                                           currys_recovery_failure_reason, track_currys_document, wait_currys_automatic_check)
-from catalog_scrape.currys_pagination import JS_PAGINATION_METADATA, completion_proof, verify_page_position
+from catalog_scrape.currys_pagination import JS_PAGINATION_METADATA, catalog_product_id, completion_proof, verify_page_position
 
 LISTING_URL = "https://www.currys.co.uk/tv-and-audio/televisions/tvs"
 PAGE_SIZE = 50
@@ -47,8 +48,8 @@ _JS_PAGE_STATUS = r"""() => {
   const controls = [...document.querySelectorAll('input[name*="captcha" i],iframe[src*="captcha" i]')]
     .some(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
   return {challenge: controls ||
-    /access denied|just a moment|security checkpoint|robot check|captcha/.test(title) ||
-    /access denied|verify you are human|security checkpoint|unusual traffic|robot check|complete (?:the )?captcha|enter the characters/.test(text)};
+    /access denied|just a moment|checking your (?:browser|connection)|security checkpoint|robot check|captcha/.test(title) ||
+    /access denied|checking your (?:browser|connection)|verify you are human|security checkpoint|unusual traffic|robot check|complete (?:the )?captcha|enter the characters/.test(text)};
 }"""
 
 
@@ -153,7 +154,7 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
         """配置在运行开始时冻结；current 延续每页 context，native 才整轮共用。"""
         return await new_scraper_context(browser, country=self.country, locale_override=self.locale_override)
 
-    async def _scrape_page(self, browser, start: int, *, navigation_budget: int = 2) -> tuple[int, list[dict]]:
+    async def _scrape_page(self, browser, start: int, *, navigation_budget: int = 2, weekly: bool = False) -> tuple[int, list[dict]]:
         """返回 HTTP/逻辑状态及卡片；留证发生在真正分页页面关闭之前。"""
         url = f"{LISTING_URL}?start={start}&sz={PAGE_SIZE}"
         ctx = getattr(self, '_catalog_context', None)
@@ -165,13 +166,13 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
                 ctx = await self._new_context(browser)
             page = await ctx.new_page()
             track_currys_document(page)
-            resp = await page.goto(url, wait_until="commit", timeout=50000)
+            resp = await page.goto(url, wait_until="domcontentloaded" if weekly else "commit", timeout=50000)
             status = resp.status if resp else 0
             self._last_page_info['initial_http_status'] = status
             self._last_page_info['http_status'] = status
             track_currys_document(page, status)
             recovery = None
-            if status in {200, 403}:
+            if not weekly and status in {200, 403}:
                 recovery = await wait_currys_automatic_check(page, requested_url=url, initial_status=status,
                                                             expected_kind='catalog', remaining_navigations=max(0, navigation_budget - 1))
                 if recovery['retry_allowed']:
@@ -216,6 +217,17 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
                     http_status=status, adapter=self,
                 )
                 return status, []
+            if weekly:
+                landed = urlsplit(page.url)
+                expected = urlsplit(LISTING_URL)
+                state = await page.evaluate(_JS_PAGE_STATUS)
+                if ((landed.scheme, landed.netloc, landed.path) != (expected.scheme, expected.netloc, expected.path)
+                        or state.get('challenge')):
+                    self._last_page_info.update(blocked=True, reason='unexpected_or_challenged_category')
+                    await capture_catalog_failure(page, platform=self.platform_name, country=self.country,
+                                                  stage='catalog_page', reason='unexpected_or_challenged_category',
+                                                  url=url, http_status=status, adapter=self)
+                    return 403, []
             await page.wait_for_timeout(2800)
             state = await page.evaluate(_JS_PAGE_STATUS)
             blocked = status in {401, 403, 429} or (isinstance(state, dict) and state.get('challenge') is True)
@@ -292,7 +304,7 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
         except OSError:
             pass
 
-    async def fetch_catalog_from_browser(self, browser) -> Sequence[CatalogItem]:
+    async def fetch_catalog_from_browser(self, browser, *, weekly: bool = False) -> Sequence[CatalogItem]:
         """返回明确商品观测；日价仍须自己的数量/历史门禁，周目录另验 complete。"""
         by_slug = {}
         now = datetime.now(UTC)
@@ -311,13 +323,15 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
         self._save_catalog_report()
 
         seen_page_signatures = set()
+        weekly_ids = set()
 
         async def attempt(start):
             row = self.catalog_report['pages'].setdefault(str(start), {'start': start, 'attempts': []})
             if len(row['attempts']) >= 2 or row.get('navigation_count', 0) >= 2:
                 raise RuntimeError(f'Currys start={start} 已达到本轮两次尝试上限')
             self._last_page_info = {}
-            status, cards = await self._scrape_page(browser, start, navigation_budget=max(0, 2 - row.get('navigation_count', 0)))
+            kwargs = {'weekly': True} if weekly else {}
+            status, cards = await self._scrape_page(browser, start, navigation_budget=max(0, 2 - row.get('navigation_count', 0)), **kwargs)
             info = dict(self._last_page_info)
             rate_limited = status == 429 or info.get('reason') == 'rate_limited'
             denied = not rate_limited and (bool(info.get('blocked')) or status in {401, 403})
@@ -342,7 +356,20 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
             # 明确商品观测仍交给日价原门禁；未知页位只限制完整周目录，不计连续抓取失败。
             row['pagination_evidence'] = info.get('pagination_evidence') or {}
             row['pagination_verified'] = row['pagination_evidence'].get('verified') is True
-            for card in cards if status == 200 else []:
+            if weekly and status == 200:
+                # 不把半页的旧卡片并入第二次结果。先核对页位和本窗口应有张数，再进入末页总量校验。
+                total = row['pagination_evidence'].get('trusted_total')
+                expected = min(PAGE_SIZE, total - start) if isinstance(total, int) else 0
+                product_ids = {catalog_product_id(card) for card in cards
+                               if card.get('slug') and len((card.get('title') or '').strip()) >= 8}
+                row['missing'] = not (row['pagination_verified'] and expected > 0 and None not in product_ids
+                                      and len(product_ids) == len(cards) == expected and weekly_ids.isdisjoint(product_ids))
+                if not row['missing']:
+                    weekly_ids.update(product_ids)
+                row['retryable'] = row['missing'] and row['navigation_count'] < 2
+                event['expected_cards'] = expected
+                event['window_complete'] = not row['missing']
+            for card in cards if status == 200 and not (weekly and row['missing']) else []:
                 slug = card.get('slug')
                 if slug and len((card.get('title') or '').strip()) >= 8 and slug not in by_slug:
                     by_slug[slug] = card
@@ -353,18 +380,27 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
 
         self._catalog_context = None
         try:
-            if get_browser_profile(browser) == 'native':
+            if weekly:
+                # 周目录只使用同一普通浏览器会话读取类目。站点拒绝时直接报告缺口。
+                self._catalog_context = await browser.new_context(locale='en-GB', timezone_id='Europe/London')
+            elif get_browser_profile(browser) == 'native':
                 self._catalog_context = await self._new_context(browser)
             consecutive_failed = consecutive_denied = 0
             for index in range(MAX_PAGES):
                 start = index * PAGE_SIZE
                 status, cards, row = await attempt(start)
                 # 恢复旧的有界页内重试：每页总共至多两次，不再追加第三次补抓。
-                if row['retryable'] and not self.catalog_report['rate_limited']:
+                if row['retryable'] and not self.catalog_report['rate_limited'] and not (weekly and row['access_denied']):
                     await asyncio.sleep(2.5)
                     status, cards, row = await attempt(start)
                 if self.catalog_report['rate_limited']:
                     self.catalog_report['termination'] = 'rate_limited'
+                    break
+                if weekly and row['access_denied']:
+                    self.catalog_report.update(termination='access_denied', blocked=True)
+                    break
+                if weekly and row['missing']:
+                    self.catalog_report['termination'] = 'unresolved_page_gap'
                     break
                 if status == 200:
                     consecutive_failed = consecutive_denied = 0
@@ -373,6 +409,9 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
                     if proof['complete']:
                         self.catalog_report['end_observed'] = True
                         self.catalog_report['termination'] = 'verified_last_window'
+                        break
+                    if weekly and proof['last_window_contains_total']:
+                        self.catalog_report['termination'] = 'unverified_last_window'
                         break
                     if not cards:
                         self.catalog_report['end_observed'] = False
@@ -420,7 +459,7 @@ class CurrysCatalogAdapter(BaseCatalogAdapter):
         return self._build_items(by_slug)
 
     async def fetch_catalog(self, page) -> Sequence[CatalogItem]:
-        items = await self.fetch_catalog_from_browser(page.context.browser)
+        items = await self.fetch_catalog_from_browser(page.context.browser, weekly=True)
         if not self.catalog_report['complete']:
             error = CurrysCatalogIncomplete(
                 f"Currys 目录不完整: missing_pages={self.catalog_report['missing_pages']}, "

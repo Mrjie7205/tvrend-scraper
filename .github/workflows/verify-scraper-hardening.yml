@@ -2,6 +2,13 @@ name: Verify scraper diagnostics and safe publication
 
 # 只验证实现与诊断材料，不提交目录、价格或 mapping。
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "scripts/**"
+      - "tests/**"
+      - ".github/workflows/**"
+      - "requirements*.txt"
   push:
     branches:
       - "codex/channel-hardening-*"

@@ -126,6 +126,17 @@ def verify_page_position(start: int, size: int, pagination: dict, metadata: dict
             'shown_present': bool(metadata.get('shown_counts') or metadata.get('ranges'))}
 
 
+def catalog_product_id(card):
+    try:
+        parsed = urlparse(card.get('href') or '')
+    except (TypeError, ValueError):
+        return None
+    match = re.search(r'(?<!\d)(\d{7,9})\.html$', parsed.path, re.IGNORECASE)
+    if '/products/' in parsed.path and match and (not parsed.netloc or parsed.netloc == 'www.currys.co.uk'):
+        return match.group(1)
+    return None
+
+
 def completion_proof(pages: dict, cards: dict, *, current_start: int, size: int) -> dict:
     """只有可信总数、连续正确页序和真实产品ID全集三者吻合才接受末页。"""
     expected_starts = list(range(0, current_start + 1, size))
@@ -140,15 +151,9 @@ def completion_proof(pages: dict, cards: dict, *, current_start: int, size: int)
             totals.add(evidence['trusted_total'])
     unique_ids, invalid = set(), 0
     for card in cards.values():
-        href = card.get('href') or ''
-        try:
-            parsed = urlparse(href)
-        except (TypeError, ValueError):
-            invalid += 1
-            continue
-        match = re.search(r'(?<!\d)(\d{7,9})\.html$', parsed.path, re.IGNORECASE)
-        if '/products/' in parsed.path and match and (not parsed.netloc or parsed.netloc == 'www.currys.co.uk'):
-            unique_ids.add(match.group(1))
+        product_id = catalog_product_id(card)
+        if product_id:
+            unique_ids.add(product_id)
         else:
             invalid += 1
     total = next(iter(totals)) if len(totals) == 1 else None

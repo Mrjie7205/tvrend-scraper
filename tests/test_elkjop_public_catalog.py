@@ -70,3 +70,47 @@ def test_source_only_product_ids_and_vat_prices():
         public.product({**card, "sku": "912298"}, 2025)
     with pytest.raises(ValueError):
         public.product(card, 2026)
+
+
+@pytest.mark.parametrize("header,delay", [("4", 4), ("", 60)])
+def test_rate_limit_waits_once_for_same_page_then_stops(header, delay, tmp_path, monkeypatch):
+    monkeypatch.setenv("ELKJOP_PUBLIC_RECEIPT", str(tmp_path / "report.json"))
+    wait = AsyncMock()
+    monkeypatch.setattr(public.asyncio, "sleep", wait)
+    url = public.market._page_url(2025)
+    page = SimpleNamespace(url=url, title=AsyncMock(return_value="Too Many Requests"),
+                           locator=lambda selector: SimpleNamespace(inner_text=AsyncMock(return_value="Try later")),
+                           goto=AsyncMock(return_value=SimpleNamespace(status=429, headers={"retry-after": header})))
+    report = {"requests": []}
+    with pytest.raises(ValueError, match="source_rate_limited"):
+        asyncio.run(public.read_page(page, url, 2025, 1, report))
+    wait.assert_awaited_once_with(delay)
+    assert [c.args[0] for c in page.goto.await_args_list] == [url, url]
+    assert report["rateLimitWaitSeconds"] == delay
+
+
+def test_http_date_delay_and_invalid_header():
+    now = public.datetime(2026, 12, 28, 10, tzinfo=public.UTC)
+    assert public.retry_delay("Mon, 28 Dec 2026 10:00:17 GMT", now) == 17
+    assert public.retry_delay("60 seconds", now) is None
+
+
+@pytest.mark.parametrize("challenge,expected_requests", [(False, 2), (True, 1)])
+def test_short_rate_limit_wait_requires_ordinary_page(monkeypatch, tmp_path, challenge, expected_requests):
+    monkeypatch.setenv("ELKJOP_PUBLIC_RECEIPT", str(tmp_path / "report.json"))
+    wait = AsyncMock()
+    monkeypatch.setattr(public.asyncio, "sleep", wait)
+    url = public.market._page_url(2026)
+    page = SimpleNamespace(url=url, title=AsyncMock(return_value="Security Checkpoint" if challenge else "TV"),
+                           locator=lambda selector: SimpleNamespace(inner_text=AsyncMock(return_value="TV")),
+                           goto=AsyncMock(side_effect=[SimpleNamespace(status=429, headers={"retry-after": "5"}),
+                                                      SimpleNamespace(status=200)]))
+    if challenge:
+        with pytest.raises(ValueError, match="source_access_challenge"):
+            asyncio.run(public.read_page(page, url, 2026, 1, {"requests": []}))
+        wait.assert_not_awaited()
+    else:
+        note = asyncio.run(public.read_page(page, url, 2026, 1, {"requests": []}))
+        wait.assert_awaited_once_with(5)
+        assert note["httpStatus"] == 200
+    assert page.goto.await_count == expected_requests

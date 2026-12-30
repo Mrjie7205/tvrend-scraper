@@ -32,7 +32,7 @@ def automatic(script='', extra=''):
             "<p>Please give us up to 5 seconds to complete this check</p>" + extra + script)
 
 
-async def make_fixture(playwright, mode, *, kind='product'):
+async def make_fixture(playwright, mode, *, kind='product', timing=None):
     from playwright.async_api import Error
     try:
         browser = await playwright.chromium.launch(headless=True)
@@ -57,7 +57,10 @@ async def make_fixture(playwright, mode, *, kind='product'):
             if parsed.path == '/delay.js':
                 await asyncio.sleep(0.3)
             if parsed.path == '/late.js':
-                await asyncio.sleep(1.0)
+                if timing:
+                    await timing.finish_script.wait()
+                else:
+                    await asyncio.sleep(1.0)
             try:
                 await route.fulfill(status=200, content_type='text/javascript', body='/* offline fixture */')
             except Error:
@@ -67,7 +70,10 @@ async def make_fixture(playwright, mode, *, kind='product'):
         number = traffic['documents']
         if mode in {'normal', 'normal_captcha', 'normal_turnstile', 'normalized_catalog'} or (number > 1 and mode in {'automatic', 'delayed_dom', 'retry', 'wrong_target', 'delayed_200', 'late_dom', 'in_flight_retry'}):
             status, body = 200, normal
-            if number > 1 and mode in {'delayed_200', 'in_flight_retry'}:
+            if timing and number > 1:
+                timing.request_started.set()
+                await timing.release_document.wait()
+            elif number > 1 and mode in {'delayed_200', 'in_flight_retry'}:
                 await asyncio.sleep(0.6)
             if number > 1 and mode == 'late_dom':
                 body += '<script src="/late.js"></script>'
@@ -88,7 +94,9 @@ async def make_fixture(playwright, mode, *, kind='product'):
             status, body = 429, '<title>Too many requests</title>'
         else:
             script = ''
-            if mode == 'automatic':
+            if timing:
+                script = '<script>addEventListener("fixture:next",()=>location.reload(),{once:true})</script>'
+            elif mode == 'automatic':
                 script = '<script>setTimeout(()=>location.reload(),80)</script>'
             elif mode in {'delayed_200', 'late_dom', 'in_flight_retry'}:
                 script = '<script>setTimeout(()=>location.reload(),160)</script>'
@@ -288,16 +296,26 @@ def test_catalog_200_read_failure_keeps_http_status_without_claiming_challenge(m
 def test_real_new_200_has_independent_ready_budget_after_automatic_budget(tmp_path, monkeypatch, mode):
     from playwright.async_api import async_playwright
     monkeypatch.setenv('FAILURE_EVIDENCE_DIR', str(tmp_path / 'failures'))
-    monkeypatch.setattr(monitor_module, 'capture_failure', AsyncMock(return_value=None))
     async def exercise():
+        timing = SimpleNamespace(request_started=asyncio.Event(), release_document=asyncio.Event(), finish_script=asyncio.Event())
+        timeout = 0.25
         async with async_playwright() as playwright:
-            browser, context, page, url, traffic = await make_fixture(playwright, mode)
+            browser, context, page, url, traffic = await make_fixture(playwright, mode, timing=timing)
+            async def on_initial_capture(*args, **kwargs):
+                # 在已记录首个本地合成文档之后才触发后续导航，避免浏览器启动与定时器抢跑。
+                await page.evaluate('dispatchEvent(new Event("fixture:next"))')
+                await asyncio.wait_for(timing.request_started.wait(), timeout=5)
+                # 两种模式都故意在首阶段预算到期之后才交付第二份文档。
+                asyncio.get_running_loop().call_later(timeout + 0.2, timing.release_document.set)
+            capture = AsyncMock(side_effect=on_initial_capture)
+            monkeypatch.setattr(monitor_module, 'capture_failure', capture)
             try:
                 track_currys_document(page)
-                response = await page.goto(url, wait_until='commit')
+                response = await page.goto(url, wait_until='domcontentloaded')
                 report = await wait_currys_automatic_check(page, requested_url=url, initial_status=response.status,
-                    timeout_seconds=0.25, normal_ready_timeout_seconds=1.2, remaining_navigations=1)
-                assert report['target_verified'] and report['final_status'] == 200
+                    timeout_seconds=timeout, normal_ready_timeout_seconds=6, remaining_navigations=1)
+                capture.assert_awaited_once()
+                assert report['target_verified'] and report['final_status'] == 200, report
                 assert report['navigation_count'] == report['committed_documents'] == 2
                 assert traffic['documents'] == 2 and traffic['external_allowed'] == 0
                 if mode == 'late_dom':
@@ -306,6 +324,8 @@ def test_real_new_200_has_independent_ready_budget_after_automatic_budget(tmp_pa
                     'synthetic': True, 'mode': mode, 'context_offline': not await page.evaluate('navigator.onLine'),
                     'traffic': traffic, 'recovery': report}, ensure_ascii=False, indent=2), encoding='utf-8')
             finally:
+                timing.release_document.set()
+                timing.finish_script.set()
                 await browser.close()
     asyncio.run(exercise())
 

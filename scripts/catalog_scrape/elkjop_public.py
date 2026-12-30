@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+import math
 import json
 import os
 from pathlib import Path
@@ -23,6 +25,61 @@ def save(report):
     dest = receipt_path()
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def retry_delay(header: str, now: datetime) -> int | None:
+    """无指示时等 60 秒；无效指示不猜测，过长的等待留给下轮。"""
+    if not header:
+        return 60
+    if header.isascii() and header.isdigit() and len(header) <= 10:
+        return max(1, int(header))
+    try:
+        when = parsedate_to_datetime(header)
+        if when.tzinfo is not None:
+            return max(1, math.ceil((when - now).total_seconds()))
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
+
+
+async def public_challenge(page):
+    title = await page.title()
+    text = (await page.locator("body").inner_text(timeout=4000))[:8192]
+    return bool(re.search(
+        r"security checkpoint|verify you are human|verifiser at du er et menneske|captcha|"
+        r"checking your browser|access denied|just a moment", title + "\n" + text, re.I,
+    ))
+
+
+async def read_page(page, url, year, page_no, report):
+    while True:
+        note = {"year": year, "page": page_no}
+        report["requests"].append(note)
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        code = response.status if response else None
+        note["httpStatus"] = code
+        if code == 200:
+            if await public_challenge(page):
+                raise ValueError("source_access_challenge")
+            if not public_page_matches(url, page.url):
+                raise ValueError("unexpected_category_redirect")
+            return note
+        if code != 429:
+            raise ValueError("source_http_refusal_or_error")
+        header = (response.headers.get("retry-after") or "").strip()
+        if header and header.isascii() and len(header) <= 64 and re.fullmatch(r"[A-Za-z0-9 :,\-]+", header):
+            note["retryAfter"] = header
+        delay = retry_delay(header, datetime.now(UTC))
+        # 每轮最多延后一次，只请求原页。长限流与访问验证均立即交付失败凭据。
+        if report.get("rateLimitWaitSeconds") is not None or delay is None or delay > 90:
+            raise ValueError("source_rate_limited")
+        if not public_page_matches(url, page.url):
+            raise ValueError("unexpected_category_redirect")
+        if await public_challenge(page):
+            raise ValueError("source_access_challenge")
+        report["rateLimitWaitSeconds"] = delay
+        save(report)
+        await asyncio.sleep(delay)
 
 
 def public_page_matches(requested, final):
@@ -103,6 +160,7 @@ async def collect(page):
         for year in market.TARGET_YEARS:
             end, total, page_no = 0, None, 0
             brands = Counter()
+            priced = 0
             while total is None or end < total:
                 page_no += 1
                 if page_no > 150:
@@ -110,28 +168,7 @@ async def collect(page):
                 if report["requests"]:
                     await asyncio.sleep(2)
                 url = market._page_url(year, page_no)
-                note = {"year": year, "page": page_no}
-                report["requests"].append(note)
-                response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                code = response.status if response else None
-                note["httpStatus"] = code
-                if code != 200:
-                    if response:
-                        retry = response.headers.get("retry-after", "")
-                        if retry.isascii() and len(retry) <= 64 and re.fullmatch(r"[A-Za-z0-9 :,\-]+", retry):
-                            note["retryAfter"] = retry
-                    raise ValueError("source_rate_limited" if code == 429 else "source_http_refusal_or_error")
-                title = await page.title()
-                text = (await page.locator("body").inner_text(timeout=4000))[:8192]
-                if re.search(
-                    r"security checkpoint|verify you are human|verifiser at du er et menneske|captcha|"
-                    r"checking your browser|access denied|just a moment",
-                    title + "\n" + text,
-                    re.I,
-                ):
-                    raise ValueError("source_access_challenge")
-                if not public_page_matches(url, page.url):
-                    raise ValueError("unexpected_category_redirect")
+                note = await read_page(page, url, year, page_no, report)
                 await page.locator("a[data-testid='product-card']").first.wait_for(timeout=8000)
                 cards = await page.evaluate(market._JS_EXTRACT)
                 end, total = checked_page_range(await page.evaluate(market._JS_RANGE_TEXT), end, total, cards)
@@ -142,6 +179,7 @@ async def collect(page):
                         raise ValueError("duplicate_listing")
                     seen.add(item.extra["elkjop_sku"])
                     brands[item.extra["source_brand"].casefold()] += 1
+                    priced += int((item.price_local or 0) > 0)
                     items.append(item)
                 report["items"] = len(items)
                 save(report)
@@ -150,9 +188,10 @@ async def collect(page):
                     return items[: market.MAX_ITEMS]
             if end < market.MIN_EXPECTED_PER_YEAR or not market.REQUIRED_SOURCE_BRANDS <= set(brands):
                 raise ValueError("year_or_brand_coverage_incomplete")
+            if not priced:
+                raise ValueError("no_local_prices_for_year")
             report["countsByYear"][str(year)] = end
-        if not any(i.price_local for i in items):
-            raise ValueError("no_local_prices")
+            report.setdefault("pricedByYear", {})[str(year)] = priced
         report.update(status="validated", complete=True)
         return items
     except Exception as exc:

@@ -344,14 +344,17 @@ class CurrysPaginationLedgerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.adapter.catalog_report['complete'])
 
     async def test_unrecovered_gap_keeps_daily_observations_but_rejects_weekly_catalog(self):
-        self.adapter._scrape_page = AsyncMock(side_effect=[
-            (200, [self.card(1)]), (503, []), (503, []), (200, []),
-        ])
+        async def get_page(browser, start, **kwargs):
+            if start == 0:
+                self.adapter._last_page_info = {'pagination_evidence': {'verified': True, 'trusted_total': 101}}
+                return 200, [self.card(i) for i in range(50)]
+            return 503, []
+        self.adapter._scrape_page = AsyncMock(side_effect=get_page)
         page = AsyncMock()
         with self.assertRaises(CurrysCatalogIncomplete):
             await self.adapter.fetch_catalog(page)
         self.assertEqual([50], self.adapter.catalog_report['missing_pages'])
-        self.assertEqual(1, self.adapter.catalog_report['observed_items'])
+        self.assertEqual(50, self.adapter.catalog_report['observed_items'])
         self.assertFalse(self.adapter.catalog_report['complete'])
 
     async def test_unverified_page_position_keeps_prices_and_later_pages_but_not_complete_weekly(self):
@@ -395,7 +398,7 @@ class CurrysPaginationLedgerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(200, self.adapter.catalog_report['pages']['250']['status'])
         self.assertTrue(all(len(row['attempts']) <= 2 for row in self.adapter.catalog_report['pages'].values()))
 
-    async def test_first_403_recovers_and_does_not_poison_complete_catalog(self):
+    async def test_weekly_first_403_stops_without_another_navigation(self):
         calls = 0
         async def page_result(browser, start, **kwargs):
             nonlocal calls
@@ -405,13 +408,29 @@ class CurrysPaginationLedgerTests(unittest.IsolatedAsyncioTestCase):
             self.adapter._last_page_info = {'pagination_evidence': {'verified': True, 'trusted_total': 1}}
             return 200, [self.card(1)]
         self.adapter._scrape_page = AsyncMock(side_effect=page_result)
-        items = await self.adapter.fetch_catalog(AsyncMock())
-        self.assertEqual(1, len(items))
+        with self.assertRaises(CurrysCatalogIncomplete):
+            await self.adapter.fetch_catalog(AsyncMock())
         self.assertTrue(self.adapter.catalog_report['had_access_denials'])
-        self.assertFalse(self.adapter.catalog_report['blocked'])
-        self.assertTrue(self.adapter.catalog_report['complete'])
-        self.assertEqual([], self.adapter.catalog_report['missing_pages'])
-        self.assertEqual(2, len(self.adapter.catalog_report['pages']['0']['attempts']))
+        self.assertTrue(self.adapter.catalog_report['blocked'])
+        self.assertFalse(self.adapter.catalog_report['complete'])
+        self.assertEqual([0], self.adapter.catalog_report['missing_pages'])
+        self.assertEqual(1, calls)
+
+    async def test_weekly_rechecks_partial_ordinary_window_without_mixing_first_attempt(self):
+        async def get_page(browser, start, **kwargs):
+            self.adapter._last_page_info = {'pagination_evidence': {'verified': True, 'trusted_total': 52}}
+            if start == 0:
+                return 200, [self.card(i) for i in range(50)]
+            if self.adapter._scrape_page.await_count == 2:
+                return 200, [self.card(999)]
+            return 200, [self.card(50), self.card(51)]
+        self.adapter._scrape_page = AsyncMock(side_effect=get_page)
+        items = await self.adapter.fetch_catalog(AsyncMock())
+        self.assertEqual(52, len(items))
+        self.assertFalse(any(item.url.endswith('10280999.html') for item in items))
+        self.assertEqual([0, 50, 50], [call.args[1] for call in self.adapter._scrape_page.await_args_list])
+        attempts = self.adapter.catalog_report['pages']['50']['attempts']
+        self.assertEqual([False, True], [event['window_complete'] for event in attempts])
 
     async def test_two_consecutive_final_403_pages_stop_with_four_total_attempts(self):
         self.adapter._scrape_page = AsyncMock(return_value=(403, []))

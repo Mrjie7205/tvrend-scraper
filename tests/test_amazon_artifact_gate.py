@@ -252,7 +252,13 @@ class AmazonArtifactGateTest(unittest.TestCase):
         self.assertLess(text.index("name: Record current scrape identity"),
                         text.index("name: Install dependencies"))
         self.assertLess(text.index("name: Record current scrape identity"),
-                        text.index("name: Run scraper safety tests"))
+                        text.index("name: Run Amazon and shared catalog safety tests"))
+        self.assertIn("tests/test_amazon_*.py", text)
+        self.assertIn("tests/test_catalog_failure_evidence.py", text)
+        self.assertNotIn("python -m pytest tests -q", text)
+        full_ci = (SCRIPTS.parent / ".github/workflows/verify-scraper-hardening.yml").read_text(encoding="utf-8")
+        self.assertIn("python -m pytest tests -q", full_ci)
+        self.assertIn("pull_request:", full_ci)
         self.assertNotIn("continue-on-error:", text)
         self.assertIn("fail-fast: false", text)
         self.assertIn("path: _amazon_download", text)
