@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import re
+from amazon_artifact_gate import parse_time, validated_limit
+from amazon_offer_country_receipt import seal_country
 
 from amazon_daily_targets import generate
 from amazon_recovery import saved_evidence, file_info
@@ -23,22 +25,31 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def verified_plan(public, day, out):
+def verified_plan(public, day, out, country=None, prior_receipts=()):
     proven, holds = saved_evidence(public, day)
-    for country in COUNTRIES:
-        c = country.lower()
+    markets = (country,) if country else COUNTRIES
+    require(set(markets) <= set(COUNTRIES), '国家无效')
+    for market in markets:
+        c = market.lower()
         evidence = file_info(public, c, day)
         require(all(proven.get(c, {}).get(k) == v for k, v in evidence.items()),
-                f'{country} 缺少与正式目录一致的当日回执')
-        require(c not in holds or holds[c] <= datetime.now(UTC), f'{country} 站点正在冷却')
-    plan = generate(public / 'catalog', day, out)
-    require(plan['ready'], '四国目录未就绪')
-    require(not any(plan['history_missing'].values()), '过去六天目录不完整')
-    require(all(0 <= plan['counts'][c] <= 2500 for c in COUNTRIES), '链接规模异常')
+                f'{market} 缺少与正式目录一致的当日回执')
+        for path in prior_receipts:
+            old = json.loads(path.read_bytes())
+            require(old.get('schema') == 2 and old.get('country') in COUNTRIES, '历史补抓回执无效')
+            if old['country'] == market and old.get('sourceLimit'):
+                end = parse_time(validated_limit(old['sourceLimit'])['notBefore'])
+                holds[c] = max(holds.get(c, end), end)
+        require(c not in holds or holds[c] <= datetime.now(UTC), f'{market} 站点冷却至 {holds.get(c)}')
+    plan = generate(public / 'catalog', day, out, country)
+    require(plan['ready'], '所选市场目录未就绪')
+    require(all(0 <= plan['counts'][c] <= 2500 for c in markets), '链接规模异常')
     return plan
 
 
-def seal(plan_dir, raw, out, code_sha, catalog_sha, run_id, attempt):
+def seal(plan_dir, raw, out, code_sha, catalog_sha, run_id, attempt, country=None, probe_outcome=None):
+    if country:
+        return seal_country(plan_dir, raw, out, code_sha, catalog_sha, run_id, attempt, country, probe_outcome)
     plan = json.loads((plan_dir / 'plan.json').read_text(encoding='utf-8'))
     require(plan['ready'] and not any(plan['history_missing'].values()), '不可交接不完整计划')
     require(all(re.fullmatch('[0-9a-f]{40}', s) for s in (code_sha, catalog_sha)), '版本无效')
@@ -91,17 +102,20 @@ if __name__ == '__main__':
     prepare = sub.add_parser('plan')
     prepare.add_argument('--public', type=Path, required=True)
     prepare.add_argument('--day', type=date.fromisoformat, required=True)
+    prepare.add_argument('--prior-manifest', type=Path, action='append', default=[])
     pack = sub.add_parser('seal')
     pack.add_argument('--raw', type=Path, required=True)
     pack.add_argument('--catalog-sha', required=True)
     for step in (prepare, pack):
         step.add_argument('--plan', type=Path, required=True)
+        step.add_argument('--country', choices=COUNTRIES, required=True)
     pack.add_argument('--out', type=Path, required=True)
+    pack.add_argument('--probe-outcome', choices=['success','failure','cancelled','skipped'])
     a = parser.parse_args()
     if a.mode == 'plan':
         require(a.day == datetime.now(UTC).date(), '只允许当日补抓')
-        result = verified_plan(a.public, a.day, a.plan)
+        result = verified_plan(a.public, a.day, a.plan, a.country, a.prior_manifest)
     else:
         result = seal(a.plan, a.raw, a.out, os.environ['GITHUB_SHA'], a.catalog_sha,
-                      os.environ['GITHUB_RUN_ID'], os.environ['GITHUB_RUN_ATTEMPT'])
+                      os.environ['GITHUB_RUN_ID'], os.environ['GITHUB_RUN_ATTEMPT'], a.country, a.probe_outcome)
     print(json.dumps(result, ensure_ascii=False))

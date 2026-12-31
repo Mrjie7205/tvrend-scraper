@@ -264,13 +264,14 @@ class AmazonDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('merge-multiple: false', download)
         self.assertIn('amazon_recovery.py validate', workflow)
         self.assertIn('amazon_recovery.py publish', workflow)
-        # 后续补抓仅允许本轮计划和本轮各市场原始观察，不能重新下载、发布常规目录或调试页面。
-        extra = [part for part in re.split(r'\n(?=      - )', recovery)
-                 if 'uses: actions/download-artifact@' in part]
-        self.assertEqual(len(extra), 3)
-        selectors = [re.search(r'^          (?:name|pattern): (.+)$', part, re.MULTILINE)[1] for part in extra]
-        tag = '${{ github.run_id }}-${{ github.run_attempt }}'
-        self.assertEqual(selectors, ['offer-plan-'+tag, 'offer-plan-'+tag, 'offer-rows-*-'+tag])
+        # 复核作业仅在本国临时目录内逐条验收。即使某站中断，已经出具的其他凭证仍能被接收。
+        self.assertNotIn('actions/download-artifact',recovery)
+        self.assertNotIn('needs.quality.result',recovery)
+        self.assertIn('fail-fast: false',recovery)
+        self.assertIn('--probe-outcome "$PROBE"',recovery)
+        self.assertIn("always() && steps.seal.outcome == 'success'",recovery)
+        self.assertIn('name: amazon-offers-${{ matrix.country }}-',recovery)
+        self.assertLess(recovery.index('name: amazon-offers-'),recovery.index('exit 1'))
         self.assertNotIn('amazon_recovery.py publish', recovery)
         self.assertNotIn('contents: write', recovery)
 

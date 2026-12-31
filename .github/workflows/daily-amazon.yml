@@ -59,6 +59,7 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          CHECK_OFFER_COOLDOWN: '1'
           AMAZON_COUNTRIES: ${{ inputs.countries }}
         run: python3 scripts/amazon_recovery.py plan --root _amazon_main
 
@@ -294,19 +295,25 @@ jobs:
           fi
 
   offer_plan:
-    name: Check same-day price recovery inputs
-    needs: [plan, publish, quality]
+    name: Verified offers (${{ matrix.country }})
+    needs: [plan, publish]
     if: >-
       always() && !cancelled() && github.repository == 'Mrjie7205/tvrend-scraper' &&
       github.ref_type == 'branch' &&
       ((github.event_name == 'workflow_dispatch' && inputs.offers_only) ||
-       (github.ref == 'refs/heads/main' && needs.quality.result == 'success' &&
-        needs.publish.result == 'success' && needs.plan.outputs.has_work == 'true'))
+       (github.ref == 'refs/heads/main' && needs.publish.result == 'success' &&
+        needs.plan.outputs.has_work == 'true'))
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
-    timeout-minutes: 8
-    outputs:
-      day: ${{ steps.prepare.outputs.day }}
-      source: ${{ steps.prepare.outputs.source }}
+    timeout-minutes: 105
+    strategy:
+      fail-fast: false
+      matrix:
+        country: [DE, ES, GB, IT]
+    env:
+      COUNTRY: ${{ matrix.country }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -319,95 +326,80 @@ jobs:
           sparse-checkout: |
             catalog
             mapping
-      - name: 同日四国正式回执校验和补抓目标
+      - name: 只选本批实际发布的站点，复核本站历史冷却
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OFFERS_ONLY: ${{ inputs.offers_only || 'false' }}
+          WANTED: ${{ inputs.countries || 'auto' }}
+        run: python3 scripts/amazon_offer_cooldown.py
+      - name: 核验本国当日目录及上游回执，生成复核清单
+        if: steps.scope.outputs.ready == 'true'
         id: prepare
+        env:
+          DAY: ${{ steps.scope.outputs.day }}
         run: |
           set -euo pipefail
-          day=$(date -u +%F)
-          python3 scripts/amazon_offer_handoff.py plan --public _published --day "$day" --plan _offer_plan
-          echo "day=$day" >> "$GITHUB_OUTPUT"
+          python3 scripts/amazon_offer_handoff.py plan --public _published --day "$DAY" --country "$COUNTRY" --plan _offer_plan
           echo "source=$(git -C _published rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          jq -r '.counts | to_entries[] | "\(.key)  \(.value) 个商品号"' _offer_plan/plan.json >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: offer-plan-${{ github.run_id }}-${{ github.run_attempt }}
-          path: _offer_plan/
-          if-no-files-found: error
-          retention-days: 7
-
-  offers:
-    needs: offer_plan
-    if: always() && !cancelled() && needs.offer_plan.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 100
-    strategy:
-      fail-fast: false
-      matrix:
-        country: [DE, ES, GB, IT]
-    env:
-      DAY: ${{ needs.offer_plan.outputs.day }}
-      COUNTRY: ${{ matrix.country }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: offer-plan-${{ github.run_id }}-${{ github.run_attempt }}
-          path: _offer_plan
       - uses: actions/setup-python@v5
+        if: steps.prepare.outcome == 'success'
         with:
           python-version: "3.11"
           cache: pip
       - name: 安装采集环境
+        if: steps.prepare.outcome == 'success'
         run: |
           pip install -r requirements.txt
           python -m playwright install --with-deps chromium
-      - name: 逐个核对目标商品及其他卖家，禁止跨日
+      - name: 核对本国商品与卖家，预留异常交接时间
+        if: steps.prepare.outcome == 'success'
+        id: probe
+        continue-on-error: true
+        env:
+          DAY: ${{ steps.scope.outputs.day }}
         run: |
           set -euo pipefail
-          test "$DAY" = "$(date -u +%F)"
           mkdir -p _offer_raw
-          touch "_offer_raw/$COUNTRY.jsonl"
-          python -u scripts/amazon_offer_probe.py --targets _offer_plan/targets.csv \
-            --countries "$COUNTRY" --directory _offer_raw --parallel 2 --day "$DAY"
-          test "$DAY" = "$(date -u +%F)"
-      - name: 保存匿名商品观察
+          timeout --signal=TERM --kill-after=20s 85m python -u scripts/amazon_offer_probe.py \
+            --targets _offer_plan/targets.csv --countries "$COUNTRY" --directory _offer_raw --parallel 2 --day "$DAY"
+      - name: 即使探针中断也按本国计划逐条复核已落盘记录
+        if: always() && steps.prepare.outcome == 'success'
+        id: seal
+        env:
+          CATALOG_SHA: ${{ steps.prepare.outputs.source }}
+          PROBE: ${{ steps.probe.outcome }}
+        run: |
+          set -euo pipefail
+          mkdir -p _offer_raw
+          python3 scripts/amazon_offer_handoff.py seal --plan _offer_plan --raw _offer_raw \
+            --country "$COUNTRY" --catalog-sha "$CATALOG_SHA" --probe-outcome "$PROBE" --out _offer_receipt
+          jq -r '"state="+.status, "limit="+((.sourceLimit != null)|tostring)' _offer_receipt/manifest.json >> "$GITHUB_OUTPUT"
+          jq -r '"### "+.country+" "+.day+" "+.status, ("已检查 "+(.attempted[.country]|tostring)+" / "+(.counts[.country]|tostring)), ("停止原因 "+(.stop.reason // "无"))' _offer_receipt/manifest.json >> "$GITHUB_STEP_SUMMARY"
+      - name: 独立保留本国访问限制
+        if: always() && steps.seal.outputs.limit == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: offer-rows-${{ matrix.country }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: _offer_raw/*.jsonl
+          name: amazon-offer-limit-${{ matrix.country }}
+          path: _offer_receipt/manifest.json
           if-no-files-found: error
-          retention-days: 3
-
-  seal_offers:
-    name: Verify four-market daily offer evidence
-    needs: [offer_plan, offers]
-    if: always() && !cancelled() && needs.offer_plan.result == 'success' && needs.offers.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
+          retention-days: 90
+      - name: 交接本站本次核验结果
+        if: always() && steps.seal.outcome == 'success'
+        uses: actions/upload-artifact@v4
         with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: offer-plan-${{ github.run_id }}-${{ github.run_attempt }}
-          path: _offer_plan
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: offer-rows-*-${{ github.run_id }}-${{ github.run_attempt }}
-          path: _offer_raw
-          merge-multiple: true
-      - name: 校验计划、国别、日期及逐链接完整性
-        env:
-          CATALOG_SHA: ${{ needs.offer_plan.outputs.source }}
-        run: |
-          python3 scripts/amazon_offer_handoff.py seal --plan _offer_plan --raw _offer_raw \
-            --catalog-sha "$CATALOG_SHA" --out _offer_receipt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: amazon-offers-${{ needs.offer_plan.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: amazon-offers-${{ matrix.country }}-${{ steps.scope.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: _offer_receipt/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
+      - name: 区分部分成功、未取到有效页面及正常完成
+        if: always() && steps.prepare.outcome == 'success'
+        env:
+          STATE: ${{ steps.seal.outputs.state }}
+          PROBE: ${{ steps.probe.outcome }}
+        run: |
+          if [[ "$STATE" = partial ]]; then echo "::warning::$COUNTRY 仅交接已完成部分"; fi
+          if [[ "$STATE" = failed || -z "$STATE" || "$PROBE" != success ]]; then
+            echo "::error::$COUNTRY 采集未完成，保留该站已核实的证据及其他站点结果"
+            exit 1
+          fi

@@ -14,6 +14,9 @@ from playwright.async_api import async_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from catalog_scrape.adapters import amazon as am
+from amazon_source_limits import retry_until, source_scope
+from amazon_artifact_gate import parse_time, validated_limit
+from amazon_offer_country_receipt import public_record
 
 MARKETS = {m.code:m for m in [am.AMAZON_GB, am.AMAZON_ES, am.AMAZON_IT, am.AMAZON_DE]}
 # 限定购买区，不从推荐区、划线价、配送费或分期月供取价。
@@ -89,6 +92,18 @@ def utcnow():
     return datetime.now(UTC).isoformat(timespec='seconds')
 
 
+def checkpoint(path, data):
+    temp = path.with_suffix(path.suffix + '.tmp')
+    temp.write_text(json.dumps(data, ensure_ascii=False) + '\n', encoding='utf8')
+    temp.replace(path)
+
+
+def retain_limit(path, limit):
+    until=parse_time(validated_limit(limit)['notBefore'])
+    if not path.exists() or until>parse_time(validated_limit(json.loads(path.read_bytes()))['notBefore']):
+        checkpoint(path,limit)
+
+
 async def observe(page, m, asin):
     url = m.base_url + '/dp/' + asin
     point = dict(country=m.code, asin=asin, url=url, observed_at=utcnow(), offers=[])
@@ -97,6 +112,12 @@ async def observe(page, m, asin):
         status = resp.status if resp else 0
         point['status'] = status
         if status in (401, 403, 429, 503):
+            if check_url(getattr(resp,'url',''),m,asin):
+                observed=datetime.now(UTC)
+                until=retry_until(status,resp.headers.get('retry-after'),observed)
+                if until:
+                    point['sourceLimit']=dict(status=status,scope='target_document',observedAt=observed.isoformat(),
+                                              notBefore=until.isoformat())
             return dict(point, state='http_stop')
         if status != 200:
             return dict(point, state='http_error')
@@ -128,6 +149,9 @@ async def observe(page, m, asin):
             return dict(point,state='no_title')
         point['state']='ok'
         if detail['other']:
+            save_main=vars(page).get('_offer_main_checkpoint')
+            if save_main:
+                save_main(point)
             try:
                 # 等商品页脚本就绪后打开站点卖家面板。绝不点击下单按钮。
                 link=page.locator('#buybox-see-all-buying-choices a:visible, #aod-ingress-link:visible').first
@@ -141,6 +165,10 @@ async def observe(page, m, asin):
                         fresh['title']==detail['title'] and am._delivery_postcode_matches(fresh['loc'],m)):
                     point['panel']=panel
                 else:
+                    if fresh['challenge']:
+                        point['stop_after']='challenge'
+                    elif not am._delivery_postcode_matches(fresh['loc'],m):
+                        point['stop_after']='postcode'
                     point['panel_error']='identity_or_postcode'
             except Exception as err:
                 point['panel_error']=type(err).__name__
@@ -165,9 +193,14 @@ def tasks(file):
 
 
 async def run_market(browser,m,ids,args):
-    if not ids:
-        return
     outfile=args.directory/(m.code+'.jsonl')
+    progress_path=args.directory/(m.code+'.progress.json')
+    limit_path=args.directory/(m.code+'.limit.json')
+    progress=dict(day=args.day,country=m.code,startedAt=utcnow(),finished=False,active=[])
+    for folder in [args.directory, *(args.prior or [])]:
+        prior_limit=folder/(m.code+'.limit.json')
+        if prior_limit.is_file() and parse_time(validated_limit(json.loads(prior_limit.read_bytes()))['notBefore'])>datetime.now(UTC):
+            raise RuntimeError('当前国家尚在本地记录的冷却期')
     done=set()
     if outfile.exists():
         for line in outfile.read_text(encoding='utf8').splitlines():
@@ -186,11 +219,50 @@ async def run_market(browser,m,ids,args):
                     done.add(item['asin'])
     ids=[a for a in ids if a not in done]
     if not ids:
+        progress.update(finished=True,finishedAt=utcnow())
+        checkpoint(progress_path,progress)
         return
     if args.day!=utcnow()[:10]:
         raise ValueError("必须在计划当天进行观察")
     print(utcnow(),m.code,'queued',len(ids),flush=True)
+    checkpoint(progress_path,progress)
     ctx=await browser.new_context(locale=m.locale,timezone_id=m.timezone)
+    stopped=asyncio.Event()
+    active={}
+    close_task=None
+
+    def stop(reason, asin=None, status=None):
+        nonlocal close_task
+        if not stopped.is_set():
+            stopped.set()
+            progress['stop']=dict(reason=reason,observedAt=datetime.now(UTC).isoformat())
+            if asin:
+                progress['stop']['asin']=asin
+            if isinstance(status,int):
+                progress['stop']['httpStatus']=status
+            if close_task is None:
+                close_task=asyncio.create_task(ctx.close())
+            checkpoint(progress_path,progress)
+
+    def record_response(response):
+        status=response.status
+        if status not in (401,403,429,503):
+            return
+        scope=source_scope(response,urlsplit(m.base_url).hostname.removeprefix('www.'))
+        if not scope:
+            return
+        observed=datetime.now(UTC)
+        until=retry_until(status,response.headers.get('retry-after'),observed)
+        # 只保存最严格的解禁时刻；不落请求头、用户地址、完整URL或会话。
+        if until:
+            retain_limit(limit_path,dict(status=status,scope=scope,observedAt=observed.isoformat(),notBefore=until.isoformat()))
+        try:
+            asin=active.get(response.request.frame.page)
+        except Exception:
+            asin=None
+        stop('http_stop',asin,status)
+
+    ctx.on('response',record_response)
     try:
         # 依靠原生浏览器缓存保证卖家列表的脚本完整加载。
         page=await ctx.new_page()
@@ -207,6 +279,7 @@ async def run_market(browser,m,ids,args):
             except Exception:
                 good=False
         if not good:
+            stop('postcode')
             print(m.code,'delivery unverified',receipt.get('result','unconfirmed'),flush=True)
             raise RuntimeError(f'{m.code} 配送地未确认')
         await page.close()
@@ -214,9 +287,17 @@ async def run_market(browser,m,ids,args):
         for a in ids: queue.put_nowait(a)
         counts=Counter()
         lock=asyncio.Lock()
-        stopped=asyncio.Event()
         async def worker():
             pg=await ctx.new_page()
+            def save_main(point):
+                if stopped.is_set() or point['observed_at'][:10]!=args.day:
+                    return
+                record,has_price=public_record(point)
+                if has_price:
+                    folder=args.directory/(m.code+'.main')
+                    folder.mkdir(exist_ok=True)
+                    checkpoint(folder/(point['asin']+'.json'),record)
+            vars(pg)['_offer_main_checkpoint']=save_main
             while not stopped.is_set() and not queue.empty():
                 async with lock:
                     if queue.empty() or stopped.is_set():break
@@ -224,11 +305,18 @@ async def run_market(browser,m,ids,args):
                     await asyncio.sleep(3.0)
                 if stopped.is_set():break
                 if args.day != utcnow()[:10]:
-                    stopped.set()
+                    stop('day_changed',asin)
                     break
+                active[pg]=asin
+                progress['active']=sorted(active.values())
+                checkpoint(progress_path,progress)
                 row=await observe(pg,m,asin)
+                if row.get('sourceLimit'):
+                    retain_limit(limit_path,row['sourceLimit'])
+                if stopped.is_set():
+                    break
                 if row['observed_at'][:10] != args.day or utcnow()[:10] != args.day:
-                    stopped.set()
+                    stop('day_changed',asin)
                     break
                 # 不归档邮编、会话、调试属性或站点中转页。仅保留本市场购买区证据。
                 for name in ('panel_landed','panel_step','heading'):
@@ -241,17 +329,27 @@ async def run_market(browser,m,ids,args):
                 counts[row['state']]+=1
                 with outfile.open('a',encoding='utf-8',newline='') as fp:
                     fp.write(json.dumps(row,ensure_ascii=False)+'\n')
+                active.pop(pg,None)
+                progress['active']=sorted(active.values())
+                checkpoint(progress_path,progress)
                 n=sum(counts.values())
                 if n%5==0 or n<=2 or row['state']!='ok':
                     print(utcnow(),m.code,n,len(ids),dict(counts),flush=True)
                 if row['state'] in ('http_stop','challenge','postcode'):
-                    stopped.set()
+                    stop(row['state'],asin,row.get('status'))
+                elif row.get('stop_after') in ('challenge','postcode'):
+                    stop(row['stop_after'],asin,row.get('status'))
             await pg.close()
         await asyncio.gather(*(worker() for _ in range(args.parallel)))
         if stopped.is_set() or not queue.empty():
             raise RuntimeError(f'{m.code} 任务未完整，未访问 {queue.qsize()}')
+        progress.update(finished=True,finishedAt=utcnow())
+        checkpoint(progress_path,progress)
     finally:
-        await ctx.close()
+        if close_task is None:
+            await ctx.close()
+        else:
+            await close_task
 
 
 async def main(args):

@@ -75,6 +75,10 @@ class TestDailyTargets(unittest.TestCase):
         self.assertFalse(plan["ready"])
         self.assertIn("DE",plan["errors"])
         self.assertFalse((dest/"targets.csv").exists())
+        independent=targets.generate(self.catalog,DAY,self.root/"es-only","ES")
+        self.assertTrue(independent["ready"])
+        self.assertEqual({"ES":1},independent["counts"])
+        self.assertEqual(6,len(independent["history_missing"]["ES"]))
 
     def test_invalid_country_day_row_count_currency_or_identity_rejected(self):
         changes = {

@@ -99,10 +99,13 @@ def market_targets(country, day_prices, prior_positive, groups):
     return sorted(targets, key=lambda r: (r["rank"], r["reason"] != RECENT, r["asin"]))
 
 
-def generate(catalog, day, destination):
+def generate(catalog, day, destination, country=None):
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"请使用新的输出目录：{destination}")
-    counts = {c.upper(): 0 for c in COUNTRIES}
+    markets = COUNTRIES if country is None else (country.lower(),)
+    if any(c not in COUNTRIES for c in markets):
+        raise ValueError("未知市场")
+    counts = {c.upper(): 0 for c in markets}
     plan = dict(day=day.isoformat(), ready=False, catalog_sha256={}, counts=counts, history_missing={}, errors={})
     mapping = catalog.parent / "mapping" / "channel_links.csv"
     plan["using_public_mapping"] = mapping.is_file()
@@ -112,7 +115,7 @@ def generate(catalog, day, destination):
         groups = {}
         plan["errors"]["mapping"] = f"{type(exc).__name__}：公共链接表无法校验"
     targets = []
-    for lowercase in COUNTRIES:
+    for lowercase in markets:
         c = lowercase.upper()
         try:
             current_path = catalog / f"amazon_{lowercase}_{day:%Y%m%d}.csv"
@@ -164,8 +167,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog", type=Path, required=True)
     parser.add_argument("--date", type=iso_day, required=True)
+    parser.add_argument("--country", choices=[c.upper() for c in COUNTRIES])
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    result = generate(args.catalog, args.date, args.out)
+    result = generate(args.catalog, args.date, args.out, args.country)
     print(json.dumps(result, ensure_ascii=False))
     raise SystemExit(0 if result["ready"] else 1)
