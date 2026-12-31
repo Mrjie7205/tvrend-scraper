@@ -355,7 +355,6 @@ jobs:
       - name: 核对本国商品与卖家，预留异常交接时间
         if: steps.prepare.outcome == 'success'
         id: probe
-        continue-on-error: true
         env:
           DAY: ${{ steps.scope.outputs.day }}
         run: |
