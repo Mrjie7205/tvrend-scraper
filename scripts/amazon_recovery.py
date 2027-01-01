@@ -232,6 +232,19 @@ def create_plan(root):
             except (ValueError, OSError, UnicodeError, csv.Error):
                 pass
     archived, uncertain = prior_evidence(root, runs, day, prior, holds)
+    # 补抓阶段的明确访问限制也约束后续常规采集。某一站无法核对时，仅暂停该站。
+    if os.environ.get("CHECK_OFFER_COOLDOWN") == "1":
+        from amazon_offer_cooldown import prior as prior_cooldown
+        for c in wanted:
+            if c in proven or c in archived:
+                continue
+            try:
+                limit = prior_cooldown(c.upper())
+                if limit:
+                    holds[c] = max(holds.get(c, limit), limit)
+            except Exception:
+                print(f"::warning::{c} 的补抓冷却记录暂时无法核对。")
+                uncertain.add(c)
     proven.update(archived)
     p = plan(
         root, day, now, wanted, {c: times.values() for c, times in tried.items()}, proven, holds, uncertain
